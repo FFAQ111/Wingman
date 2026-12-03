@@ -1,0 +1,23 @@
+{
+  "lib/forge-std": {
+    "tag": {
+      "name": "v1.15.0",
+      "rev": "0844d7e1fc5e60d77b68e469bff60265f236c398"
+    }
+  },
+  "lib/reactive-lib-omni": {
+    "tag": {
+      "name": "v0.1.0",
+      "rev": "3ade0dcf1d27e67e5783ef807e73a1b9e0c0cce8"
+    }
+  },
+  "lib/reactive-test-lib": {
+    "branch": {
+      "name": "omni",
+      "rev": "b1258ef3eadf219e689748902025898925c251df"
+    }
+  },
+  "lib/system-smart-contracts": {
+    "rev": "8f7b902700dc1a545d11b87bfb575ac06485224a"
+  }
+}

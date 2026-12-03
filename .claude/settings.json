@@ -14,6 +14,7 @@
       "Bash(forge tree *)",
       "Bash(forge selectors *)",
       "Bash(forge clean *)",
+      "Bash(forge script *)",
 
       "Bash(cast keccak *)",
       "Bash(cast sig *)",

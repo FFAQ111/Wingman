@@ -115,7 +115,9 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 回調合約授權的 Reactive 地址是 immutable。部署順序：Reactive → executor → setExecutor
 - 兩個合約都繼承 AbstractPayer，從自己的餘額付手續費：Reactive 合約付 lREACT，executor 付 ETH。部署時要注資，欠費會無聲停擺。
 - LogRecord 沒有時間戳也沒有 from；Base Sepolia 0.2 秒一個區塊，計時一律用 block.timestamp
-- 每個事件用 keccak256(chainId, txHash, logIndex) 當唯一編號，executor 只處理一次
+- 每個事件用整筆 LogRecord 的雜湊 keccak256(abi.encode(log)) 當唯一編號，executor 只處理一次。
+  鏈上靠 txHash + logIndex 保證唯一；測試裡這兩個都是 0，靠事件內容區分，所以同一個區塊做兩次一模一樣的操作，中間要 vm.roll
+- 兩個測試鎖住這個行為：同一區塊兩筆不同的 leader 買單，eventId 不同；同一筆 LogRecord 重送，eventId 相同且 executor 只處理一次
 - 每個回調都發 CallbackHandled(eventId)，方便量延遲
 
 ## 地址與常數

@@ -1,0 +1,138 @@
+# Wingman：不交私鑰的鏈上跟單
+
+參加 Reactive Omni Buildathon（DoraHacks）。截止：台灣時間 2026/12/6 04:00（UTC 12/5 20:00）。
+目標：12/4 先交一個能跑的版本，之後再更新。
+
+## 比賽重點
+- 報賽道 2「Set It and Forget It」。先做測試網（Base Sepolia + Reactive Lasna），README 寫明之後搬主網的計畫。
+- 評分四項等權重：
+  - Execution：鏈上要查得到 Reactive 交易和它觸發的回調，查不到就不評
+  - Integration：Reactive 合約要做實際的事
+  - Usefulness
+  - Craft：程式好讀、demo 能跑、文件能讓別人重現
+- 提交：公開 repo、合約地址、「來源事件 → Reactive → 回調」完整流程的交易雜湊、3 分鐘內的 demo 影片
+- 原則：核心迴圈越簡單越好，不要堆流程，不加任何鏈下 bot 或伺服器
+
+## 產品
+跟單一個「聰明錢」錢包（leader）的迷因幣交易：
+- leader 買進 → 在使用者設定的上限內跟買，自動掛止盈止損
+- leader 把幣轉出 → 全部跟著出場
+- 價格碰到止盈／止損 → 賣出
+- 跟單資金平常留在使用者錢包，靠 WETH 授權額度控制上限；持倉放在使用者自己的 executor；賣出所得只轉回 owner
+
+## 目錄地圖
+```
+src/
+  WingmanReactive.sol      Lasna：訂閱、判斷、請求回調
+  WingmanExecutor.sol      Base Sepolia：回調合約，抵達時重新檢查，直接對池子交易
+  interfaces/
+    IWingmanExecutor.sol   跨鏈介面：回調函式和事件只定義在這裡
+    IUniswapV2.sol         V2 的 Swap / Sync 事件和池子、工廠函式
+  demo/                    測試市場（0.8.29 自己寫的最小版）：迷因幣、發射平台、池子、工廠、
+                           給 leader 用原生 ETH 買的最小 router
+script/
+  Config.sol               固定常數，每個附官方來源
+  01_*.s.sol …             依部署順序編號
+  trace.py                 追蹤完整流程、量延遲
+test/
+  EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
+```
+
+## 常用指令
+```
+forge build
+forge test -vv
+forge test --match-test <名稱> -vvvv     # 單一測試，看完整呼叫過程
+forge test --gas-report
+python3 script/trace.py <交易雜湊>
+python3 script/trace.py --recent 10
+# 部署前模擬（不需要私鑰，你可以自己跑）：
+forge script script/<NN>_<步驟>.s.sol --rpc-url <base_sepolia 或 lasna> --sender <地址>
+# 真正部署（我自己跑）：上面那行加 --account <帳號> --broadcast
+```
+
+## 依賴與設定
+- 安裝（版本照 reactive-test-lib@omni 的要求鎖定）：
+  ```
+  forge install foundry-rs/forge-std@v1.15.0
+  forge install Reactive-Network/reactive-lib-omni@v0.1.0
+  forge install Reactive-Network/system-smart-contracts@8f7b902700dc1a545d11b87bfb575ac06485224a
+  forge install Reactive-Network/reactive-test-lib@omni      # 一定要加 @omni，預設分支是舊版
+  ```
+- remappings.txt：
+  ```
+  reactive-test-lib/=lib/reactive-test-lib/src/
+  @reactive/src/=lib/reactive-lib-omni/src/
+  @system/=lib/system-smart-contracts/src/
+  forge-std/=lib/forge-std/src/
+  ```
+- foundry.toml：solc_version = "0.8.29"、evm_version = "cancun"、via_ir = true、optimizer_runs = 200；
+  在 rpc_endpoints 設好 base_sepolia 和 lasna
+
+## 偵測規則
+Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from）和附帶的 ETH（value）。
+- 買進：訂閱任何 V2 池子的 Swap 事件，條件是 topic2（收款人 to）= leader。原生 ETH 買也抓得到；空投、投毒、直接轉帳不會產生 Swap。
+- 賣出：訂閱任何代幣的 Transfer，條件是 topic1（付款人）= leader，只處理我們有倉位的幣（持倉狀態從 executor 的事件得知）。
+- executor 回調抵達時要檢查：
+  1. 池子是工廠登記的真池子，並從池子讀出哪邊是 WETH
+  2. 代幣是白名單發射平台發的（防貔貅盤）
+  3. leader 付的 WETH 超過門檻（想替 leader 買來造假，至少要白送這麼多）
+  4. 我們的成交均價不比 leader 貴超過 maxDriftBps
+  5. leader 現在還持有這個幣（已經賣了就不跟）
+  6. 單筆上限、每日上限、授權額度、最多持倉數
+- 止盈止損：
+  - executor 開倉時發 PositionOpened（含止盈價、止損價），Reactive 訂閱這個事件，並動態訂閱那個池子的 Sync
+  - 觸發後有冷卻時間
+  - executor 抵達時用池子現價再確認一次（防同一筆交易裡砸盤再買回）
+- 已知限制（寫進 README）：
+  - 願意花超過門檻的錢替 leader 買的人仍能造假
+  - 經由「先收幣再轉發」的路由買的單偵測不到
+  - 多跳路由不跟
+
+## 交易方式
+- executor 不經過 router，直接對池子交易：
+  - 買進：transferFrom 把 WETH 從 owner 直接轉進池子，代幣給 executor
+  - 賣出：把代幣轉進池子，WETH 直接給 owner
+  - WETH 從頭到尾不會停在 executor
+- 成交量用池子儲備量和手續費自己算；手續費是參數（Uniswap V2 0.3%、PancakeSwap V2 0.25%）
+- 最少收到多少要用外部基準，不能只看當下儲備量：買進用 leader 成交價 ×（1 + maxDriftBps），止盈止損用觸發價
+- swap 的 data 參數傳空值
+
+## Reactive Omni 寫法
+- 只用新版：依賴 reactive-lib-omni；範例只看 reactive-smart-contract-demos 的 omni 分支
+- 禁止舊版寫法：vmOnly、rnOnly 修飾符；emit Callback；系統合約 0x…fffFfF；舊版 reactive-lib；ReactVM
+  （這裡說的是 Reactive 的舊 API，Foundry 的 vm.prank 等 cheatcode 照常使用）
+- lib/ 只讀用得到的檔案，不要整包翻
+- SYSTEM = 0x8888888888888888888888888888888888888888；react(LogRecord) 加 onlySystem
+- 訂閱：SYSTEM.subscribe(chainId, contract, topic0, topic1, topic2, topic3)
+  - 萬用字元是 0、address(0)、REACTIVE_IGNORE
+  - 至少要有一個具體條件；只能做等值比對
+  - unsubscribe 的參數必須和 subscribe 完全相同
+- 回調：SYSTEM.requestCallbackV_1_0({chainId, recipient, gasLimit, payload})
+  - payload 第一個參數是 address，傳 address(0) 佔位，網路會換成 Reactive 合約地址
+- 回調函式同時加 onlyServiceProvider 和 onlyCallbackSender(rvm)，兩道都不能拿掉
+- 條件不符就 return，不要 revert（revert 和失敗的回調照樣收費）
+- 回調合約授權的 Reactive 地址是 immutable。部署順序：Reactive → executor → setExecutor
+- 兩個合約都繼承 AbstractPayer，從自己的餘額付手續費：Reactive 合約付 lREACT，executor 付 ETH。部署時要注資，欠費會無聲停擺。
+- LogRecord 沒有時間戳也沒有 from；Base Sepolia 0.2 秒一個區塊，計時一律用 block.timestamp
+- 每個事件用 keccak256(chainId, txHash, logIndex) 當唯一編號，executor 只處理一次
+- 每個回調都發 CallbackHandled(eventId)，方便量延遲
+
+## 地址與常數
+- 固定常數只寫在 script/Config.sol，每個附官方來源網址；部署前到 dev.reactive.network 再確認，不要憑記憶
+- 部署出來的地址存在 .env，腳本之間靠它傳遞（forge 會自動讀 .env，終端機指令要先 source）；最後抄進 README
+- .env 不放私鑰；RPC 網址如果含 API key，.env 一樣不能 commit
+- 取得測試幣、水龍頭的步驟寫在 README
+- 測試幣很少：每個錢包大約只有 0.05 ETH，池子流動性和示範金額都要配合
+
+## 安全規則
+- 私鑰存在 Foundry keystore，有三個帳號：follower、leader、market。你不讀、不印、不要求我貼出來。
+- 會送交易的指令（--broadcast）列給我，我自己執行；編譯、測試、查詢、不廣播的模擬可以你自己跑
+- 合約不能有「把錢轉到任意地址」的功能。例外：AbstractPayer 的 pay() / coverDebt() 只會付給 Callback Proxy 或系統合約
+- owner 的提領只能轉回 owner
+
+## 慣例
+- 回答用中文；程式碼（含註解）、commit 訊息、README 用英文
+- 每完成一個階段就自己 commit，附英文訊息
+- 跨鏈介面只定義在 IWingmanExecutor：payload 用 abi.encodeCall 組，訂閱用事件的 .selector；池子的事件從 IUniswapV2 繼承。改了簽名會直接編譯失敗。
+- 有一個測試把 Swap、Sync 的 topic0 和收款人位置（topic2）寫死成 Uniswap V2 主網的值，確保搬主網時訂閱還對得上

@@ -1,5 +1,5 @@
-# Reactive（Wingman）開發容器：Foundry（合約、腳本、本機 anvil）＋ Claude Code。
-# VS Code 透過 devcontainer.json 用這個檔；沒有 VS Code 時，在 WSL 直接用 docker 建：
+# Reactive (Wingman) dev container: Foundry (contracts, scripts, local anvil) + Claude Code.
+# VS Code uses this file through devcontainer.json. Without VS Code, build it with docker in WSL:
 #   docker build -t reactive ~/Reactive/.devcontainer
 #   docker run -d --name Reactive \
 #     --label devcontainer.local_folder="$HOME/Reactive" \
@@ -8,21 +8,24 @@
 #     --mount source=reactive-foundry-keystores,target=/home/node/.foundry/keystores,type=volume \
 #     --mount source=claude-code-config,target=/claude-config,type=volume \
 #     reactive
-# 兩個 label 讓 VS Code 認得這個容器，「Reopen in Container」會直接接上，不會再建一個同名的。
+# The two labels let VS Code recognize this container, so "Reopen in Container" attaches to it
+# instead of creating another one with the same name.
 FROM mcr.microsoft.com/devcontainers/javascript-node:24-bookworm
 
-# Foundry 官方預編譯檔（forge、cast、anvil、chisel、solar）。要升級就改版本號再重建容器。
+# Official Foundry prebuilt binaries (forge, cast, anvil, chisel, solar).
+# To upgrade, change the version and rebuild the container.
 ARG FOUNDRY_VERSION=v1.10.1
 RUN curl -fsSL "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
     | tar -xz --no-same-owner -C /usr/local/bin
 
-# 具名 volume 的掛載點。新 volume 第一次掛上時會沿用這個目錄的擁有者，
-# 所以要先建好並交給 node，cast wallet 和 Claude Code 才寫得進去。
+# Mount points for the named volumes. A new volume takes the owner of this directory the first
+# time it is mounted, so create it up front and give it to node; otherwise cast wallet and
+# Claude Code cannot write to it.
 RUN mkdir -p /home/node/.foundry/keystores /claude-config \
     && chown -R node:node /home/node/.foundry /claude-config
 
 USER node
-# Claude Code 用 node 身分裝，之後才能自己更新。
+# Install Claude Code as node so it can update itself later.
 RUN npm install -g @anthropic-ai/claude-code
 
 ENV CLAUDE_CONFIG_DIR=/claude-config

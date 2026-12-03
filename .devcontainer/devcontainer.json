@@ -1,10 +1,10 @@
-// Reactive（Wingman）開發容器。VS Code：「Dev Containers: Reopen in Container」。
-// 不用 VS Code 時的建法寫在 Dockerfile 開頭。
+// Reactive (Wingman) dev container. In VS Code: "Dev Containers: Reopen in Container".
+// How to build it without VS Code is described at the top of the Dockerfile.
 {
   "name": "Reactive",
   "build": { "dockerfile": "Dockerfile" },
   "remoteUser": "node",
-  // 固定容器名稱，主機上可以直接 `docker exec Reactive ...`。
+  // Fixed container name, so the host can run `docker exec Reactive ...` directly.
   "runArgs": ["--name", "Reactive"],
   "customizations": {
     "vscode": {
@@ -12,9 +12,9 @@
     }
   },
   "mounts": [
-    // Foundry keystore（follower / leader / market）。專案專用 volume，重建容器後還在。
+    // Foundry keystore (follower / leader / market). Project-only volume; survives container rebuilds.
     "source=reactive-foundry-keystores,target=/home/node/.foundry/keystores,type=volume",
-    // Claude Code 狀態（登入、設定、記憶），本機所有開發容器共用。
+    // Claude Code state (login, settings, memory), shared by every dev container on this machine.
     "source=claude-code-config,target=/claude-config,type=volume"
   ]
 }

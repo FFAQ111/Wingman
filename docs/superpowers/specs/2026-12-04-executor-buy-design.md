@@ -79,17 +79,17 @@ function onLeaderSwap(address callbackSender, LeaderSwap calldata swap) external
 ## Demo 數字
 leader 買完、價格已被推高之後才輪到我們，所以我們的均價天生比 leader 貴。忽略手續費時：
 偏離 ≈ (leader 金額 + 跟買金額) ÷ 池子的 WETH 深度。
-初始值（照目前資金：market 0.005、leader 0.002、follower 0.002 ETH）：
+照目前資金（market 0.005、leader 0.002、follower 0.002 ETH），leader 和跟買各占池子 2～3%：
 
 | 數字 | 值 | 理由 |
 |---|---|---|
 | 池子 WETH 深度 | 0.002 ETH | market 開兩個池子還留得下 gas |
-| leader 每筆 | 0.0002 ETH | 池子的 10%，leader 的錢夠買九筆左右 |
-| 單筆上限 | 0.00005 ETH | 跟買 = min(0.0002, 0.00005)；偏離約 12.5% |
-| 門檻 | 0.0001 ETH | leader 每筆都超過 |
-| 每日上限 | 0.0005 ETH | 十筆 |
+| leader 每筆 | 0.00005 ETH | 池子的 2.5% |
+| 單筆上限 | 0.00004 ETH | 池子的 2%；跟買 = min(0.00005, 0.00004)；偏離約 4.5%（449 bps） |
+| 門檻 | 0.00003 ETH | leader 每筆都超過 |
+| 每日上限 | 0.0004 ETH | 十筆 |
 | 最多持倉數 | 3 | |
-| maxDriftBps | 由測試反推 | 實際偏離再留一筆小額交易插隊的空間，預計 2000 左右 |
+| maxDriftBps | 1000 | 測試反推：偏離 449 bps 再留 500 bps 給一筆小額交易插隊。leader 買到池子的 10% 時偏離約 12%，會被擋成 PriceDrift（反向測試） |
 
 這些數字放在 `script/DemoConfig.sol`，測試和之後的部署腳本共用，改了數字測試會重新驗證。
 

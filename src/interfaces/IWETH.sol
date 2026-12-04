@@ -7,4 +7,8 @@ import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 ///         (Config.BASE_SEPOLIA_WETH).
 interface IWETH is IERC20 {
     function deposit() external payable;
+
+    /// @notice Burns `amount` of the caller's WETH and sends the caller that much ETH. WETH9 sends it with
+    ///         `transfer`, so a contract caller's `receive()` gets only 2,300 gas.
+    function withdraw(uint256 amount) external;
 }

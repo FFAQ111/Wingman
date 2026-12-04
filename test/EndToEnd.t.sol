@@ -166,7 +166,7 @@ contract EndToEndTest is ReactiveTest {
     function _leaderBuys(address token) internal {
         _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
         hoax(leader, DemoConfig.LEADER_BUY);
-        router.buy{ value: DemoConfig.LEADER_BUY }(token);
+        router.buy{ value: DemoConfig.LEADER_BUY }(token, 0);
         _switchToChain(Config.LASNA_CHAIN_ID);
     }
 

@@ -213,7 +213,7 @@ contract DemoMarketTest is Test {
         assertEq(IUniswapV2Pair(pair).token0(), address(weth));
 
         hoax(leader, 0.001 ether);
-        uint256 amountOut = router.buy{ value: 0.001 ether }(token);
+        uint256 amountOut = router.buy{ value: 0.001 ether }(token, 0);
 
         assertEq(amountOut, _v2AmountOut(0.001 ether, 0.01 ether, launchpad.SUPPLY()));
         assertEq(IERC20(token).balanceOf(leader), amountOut);
@@ -225,7 +225,7 @@ contract DemoMarketTest is Test {
         assertEq(IUniswapV2Pair(pair).token1(), address(weth));
 
         hoax(leader, 0.001 ether);
-        uint256 amountOut = router.buy{ value: 0.001 ether }(token);
+        uint256 amountOut = router.buy{ value: 0.001 ether }(token, 0);
 
         assertEq(amountOut, _v2AmountOut(0.001 ether, 0.01 ether, launchpad.SUPPLY()));
         assertEq(IERC20(token).balanceOf(leader), amountOut);
@@ -241,10 +241,112 @@ contract DemoMarketTest is Test {
         if (address(weth) < token) emit IUniswapV2Pair.Swap(address(router), 0.001 ether, 0, 0, amountOut, leader);
         else emit IUniswapV2Pair.Swap(address(router), 0, 0.001 ether, amountOut, 0, leader);
         hoax(leader, 0.001 ether);
-        router.buy{ value: 0.001 ether }(token);
+        router.buy{ value: 0.001 ether }(token, 0);
+    }
+
+    function test_router_buyRevertsBelowMinOut() public {
+        (address token,) = _launch(0.01 ether);
+        uint256 quote = _v2AmountOut(0.001 ether, 0.01 ether, launchpad.SUPPLY());
+        hoax(leader, 0.001 ether);
+        vm.expectRevert(V2Router.BelowMinOut.selector);
+        router.buy{ value: 0.001 ether }(token, quote + 1);
+        vm.prank(leader);
+        assertEq(router.buy{ value: 0.001 ether }(token, quote), quote);
+    }
+
+    function test_router_sellWithWethAsToken0() public {
+        _useWethAt(address(0x1000));
+        (address token, address pair) = _launch(0.01 ether);
+        assertEq(IUniswapV2Pair(pair).token0(), address(weth));
+        _assertSellsWholeBalanceForEth(token, pair);
+    }
+
+    function test_router_sellWithWethAsToken1() public {
+        _useWethAt(address(type(uint160).max));
+        (address token, address pair) = _launch(0.01 ether);
+        assertEq(IUniswapV2Pair(pair).token1(), address(weth));
+        _assertSellsWholeBalanceForEth(token, pair);
+    }
+
+    function test_router_sellRevertsBelowMinOut() public {
+        (address token, address pair) = _launch(0.01 ether);
+        uint256 bought = _buyAs(leader, token, 0.001 ether);
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pair, token);
+        uint256 expected = _v2AmountOut(bought, tokenReserve, wethReserve);
+
+        vm.startPrank(leader);
+        IERC20(token).approve(address(router), bought);
+        vm.expectRevert(V2Router.BelowMinOut.selector);
+        router.sell(token, expected + 1);
+        vm.stopPrank();
+    }
+
+    /// @dev The seller's Transfer into the pair is what WingmanReactive follows. The pair pays the router, so no Swap
+    ///      names the seller as recipient: to WingmanReactive that would look like a leader buy.
+    function test_router_sellEmitsSellerTransferAndPaysTheRouter() public {
+        (address token, address pair) = _launch(0.01 ether);
+        uint256 bought = _buyAs(leader, token, 0.001 ether);
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pair, token);
+        uint256 out = _v2AmountOut(bought, tokenReserve, wethReserve);
+
+        vm.startPrank(leader);
+        IERC20(token).approve(address(router), bought);
+        vm.expectEmit(token);
+        emit IERC20.Transfer(leader, pair, bought);
+        vm.expectEmit(pair);
+        if (address(weth) < token) emit IUniswapV2Pair.Swap(address(router), 0, bought, out, 0, address(router));
+        else emit IUniswapV2Pair.Swap(address(router), bought, 0, 0, out, address(router));
+        router.sell(token, 0);
+        vm.stopPrank();
+    }
+
+    function test_router_acceptsEthOnlyFromWeth() public {
+        vm.deal(alice, 1 ether);
+        vm.prank(alice);
+        (bool ok,) = address(router).call{ value: 1 }("");
+        assertFalse(ok);
+    }
+
+    // ---------------------------------------------------------------- WETH (test stand-in)
+
+    function test_weth_withdrawBurnsAndSendsEth() public {
+        hoax(alice, 1 ether);
+        weth.deposit{ value: 1 ether }();
+
+        vm.expectEmit(address(weth));
+        emit WETH.Withdrawal(alice, 0.4 ether);
+        vm.prank(alice);
+        weth.withdraw(0.4 ether);
+
+        assertEq(weth.balanceOf(alice), 0.6 ether);
+        assertEq(weth.totalSupply(), 0.6 ether);
+        assertEq(alice.balance, 0.4 ether);
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// @dev `account` buys `token` with exactly `eth`, so it holds no ETH afterwards.
+    function _buyAs(address account, address token, uint256 eth) internal returns (uint256 bought) {
+        hoax(account, eth);
+        bought = router.buy{ value: eth }(token, 0);
+    }
+
+    /// @dev The leader buys, then sells the whole balance back through the router and is paid the V2 price in ETH.
+    function _assertSellsWholeBalanceForEth(address token, address pair) internal {
+        uint256 bought = _buyAs(leader, token, 0.001 ether);
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pair, token);
+        uint256 expected = _v2AmountOut(bought, tokenReserve, wethReserve);
+
+        vm.startPrank(leader);
+        IERC20(token).approve(address(router), bought);
+        assertEq(router.sell(token, expected), expected);
+        vm.stopPrank();
+
+        assertEq(IERC20(token).balanceOf(leader), 0, "sells the whole balance");
+        assertEq(leader.balance, expected, "paid in ETH");
+        assertEq(weth.balanceOf(address(router)), 0, "no WETH stays in the router");
+        assertEq(address(router).balance, 0, "no ETH stays in the router");
+    }
 
     /// @dev Rebuilds the market around a WETH at a chosen address, to control which side of each pair it is on.
     function _useWethAt(address at) internal {

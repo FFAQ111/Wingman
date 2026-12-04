@@ -276,7 +276,7 @@ contract WingmanExecutorTest is Test {
         (address token,) = _launch(POOL_ETH);
         IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
         hoax(market, 0.2 ether);
-        router.buy{ value: 0.2 ether }(token); // someone pumps the pool before the callback lands
+        router.buy{ value: 0.2 ether }(token, 0); // someone pumps the pool before the callback lands
         uint256 before = weth.balanceOf(follower);
         _assertStatus(_deliver(swap), IWingmanExecutor.Status.PriceDrift);
         assertEq(weth.balanceOf(follower), before);
@@ -453,7 +453,7 @@ contract WingmanExecutorTest is Test {
     /// @dev The leader buys through the router; returns the LeaderSwap that WingmanReactive would send for that Swap.
     function _leaderBuys(address token, uint256 eth) internal returns (IWingmanExecutor.LeaderSwap memory) {
         hoax(leader, eth);
-        uint256 out = router.buy{ value: eth }(token);
+        uint256 out = router.buy{ value: eth }(token, 0);
         return _swapFor(factory.getPair(token, address(weth)), token, eth, 0, 0, out);
     }
 

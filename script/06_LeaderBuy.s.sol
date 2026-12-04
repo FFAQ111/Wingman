@@ -19,14 +19,15 @@ contract LeaderBuy is Script {
     function run() external returns (IWingmanExecutor.Status status, uint256 callbackGas) {
         require(block.chainid == Config.BASE_SEPOLIA_CHAIN_ID, "run with --rpc-url base_sepolia");
         address leader = vm.envAddress("LEADER");
-        V2Router router = V2Router(vm.envAddress("ROUTER"));
+        V2Router router = V2Router(payable(vm.envAddress("ROUTER")));
         address token = vm.envAddress("TOKEN");
         IWingmanExecutor executor = IWingmanExecutor(vm.envAddress("EXECUTOR"));
         address reactive = vm.envAddress("REACTIVE");
 
         vm.recordLogs();
         vm.startBroadcast();
-        router.buy{ value: DemoConfig.LEADER_BUY }(token);
+        // No minimum output: the demo leader needs no protection on testnet. DemoMarket.t.sol covers minOut.
+        router.buy{ value: DemoConfig.LEADER_BUY }(token, 0);
         vm.stopBroadcast();
         IWingmanExecutor.LeaderSwap memory swap = _leaderSwap(vm.getRecordedLogs(), leader);
 

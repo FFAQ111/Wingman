@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.29;
 
+import { ILaunchpad } from "../interfaces/ILaunchpad.sol";
 import { IUniswapV2Factory, IUniswapV2Pair } from "../interfaces/IUniswapV2.sol";
 import { IWETH } from "../interfaces/IWETH.sol";
 import { MemeToken } from "./MemeToken.sol";
@@ -8,7 +9,7 @@ import { MemeToken } from "./MemeToken.sol";
 /// @title Launchpad
 /// @notice Issues MemeTokens and opens their WETH market in one call. WingmanExecutor buys only tokens that a
 ///         whitelisted launchpad reports in isLaunched, so it never buys a token whose code could block selling.
-contract Launchpad {
+contract Launchpad is ILaunchpad {
     uint256 public constant SUPPLY = 1_000_000_000e18;
     /// @notice Smallest ETH a launch accepts, so no pair opens empty or with dust liquidity.
     uint256 public constant MIN_ETH = 0.001 ether;

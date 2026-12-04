@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.29;
+
+import { Test, Vm } from "forge-std/Test.sol";
+import { IERC20 } from "forge-std/interfaces/IERC20.sol";
+import { AbstractCallback } from "@reactive/src/base/AbstractCallback.sol";
+import { AbstractPayer } from "@reactive/src/base/AbstractPayer.sol";
+import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
+import { DemoConfig } from "../script/DemoConfig.sol";
+import { WingmanExecutor } from "../src/WingmanExecutor.sol";
+import { Launchpad } from "../src/demo/Launchpad.sol";
+import { V2Factory } from "../src/demo/V2Factory.sol";
+import { V2Pair } from "../src/demo/V2Pair.sol";
+import { V2Router } from "../src/demo/V2Router.sol";
+import { IUniswapV2Factory, IUniswapV2Pair } from "../src/interfaces/IUniswapV2.sol";
+import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
+import { MockCallbackProxy } from "./mocks/MockCallbackProxy.sol";
+import { WETH } from "./mocks/WETH.sol";
+
+/// @notice WingmanExecutor's copy-buy callback, called the way the callback proxy calls it. The pools are the real
+///         demo market, so every check runs against real V2 state.
+contract WingmanExecutorTest is Test {
+    uint256 internal constant POOL_ETH = 1 ether;
+    uint256 internal constant LEADER_BUY = 0.01 ether;
+
+    address internal reactive = makeAddr("reactive");
+    address internal follower = makeAddr("follower");
+    address internal leader = makeAddr("leader");
+    address internal market = makeAddr("market");
+
+    MockCallbackProxy internal proxy;
+    WETH internal weth;
+    V2Factory internal factory;
+    Launchpad internal launchpad;
+    V2Router internal router;
+    WingmanExecutor internal executor;
+    uint256 internal nonce;
+
+    function setUp() public {
+        proxy = new MockCallbackProxy();
+        weth = new WETH();
+        factory = new V2Factory();
+        _rebuild();
+    }
+
+    // ---------------------------------------------------------------- buying
+
+    function test_buy_copiesLeaderAtPoolPrice() public {
+        _useWethAt(address(0x1000)); // WETH is token0
+        (address token, address pool) = _launch(POOL_ETH);
+        assertEq(IUniswapV2Pair(pool).token0(), address(weth));
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pool, token);
+        uint256 expectedOut = _v2AmountOut(0.005 ether, wethReserve, tokenReserve);
+        uint256 followerWeth = weth.balanceOf(follower);
+
+        vm.expectEmit(address(executor));
+        emit IWingmanExecutor.PositionOpened(token, pool, 0.005 ether, expectedOut);
+        vm.expectEmit(address(executor));
+        emit IWingmanExecutor.CallbackHandled(swap.eventId, swap.txHash, swap.logIndex, IWingmanExecutor.Status.Bought);
+        vm.prank(address(proxy));
+        executor.onLeaderSwap(reactive, swap);
+
+        assertEq(weth.balanceOf(follower), followerWeth - 0.005 ether, "WETH comes from the owner");
+        assertEq(IERC20(token).balanceOf(address(executor)), expectedOut, "tokens go to the executor");
+        assertEq(weth.balanceOf(address(executor)), 0, "WETH never stays in the executor");
+        assertEq(executor.positionOf(token), expectedOut);
+        assertEq(executor.openPositions(), 1);
+        assertEq(executor.spentToday(), 0.005 ether);
+    }
+
+    function test_buy_worksWithWethAsToken1() public {
+        _useWethAt(address(type(uint160).max));
+        (address token, address pool) = _launch(POOL_ETH);
+        assertEq(IUniswapV2Pair(pool).token1(), address(weth));
+        _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        assertGt(IERC20(token).balanceOf(address(executor)), 0);
+    }
+
+    function test_buy_sizeIsLeaderAmountCappedAtMaxPerTrade() public {
+        (address big,) = _launch(POOL_ETH);
+        (address small,) = _launch(POOL_ETH);
+        uint256 before = weth.balanceOf(follower);
+        _assertStatus(_deliver(_leaderBuys(big, 0.01 ether)), IWingmanExecutor.Status.Bought);
+        assertEq(before - weth.balanceOf(follower), 0.005 ether, "capped at maxPerTrade");
+        _assertStatus(_deliver(_leaderBuys(small, 0.002 ether)), IWingmanExecutor.Status.Bought);
+        assertEq(before - weth.balanceOf(follower), 0.007 ether, "same as the leader below the cap");
+    }
+
+    // ---------------------------------------------------------------- who may call
+
+    function test_callback_onlyFromCallbackProxy() public {
+        (address token,) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        address stranger = makeAddr("stranger");
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, stranger, address(proxy)));
+        executor.onLeaderSwap(reactive, swap);
+    }
+
+    function test_callback_onlyFromWingmanReactive() public {
+        (address token,) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        address impostor = makeAddr("impostor");
+        vm.prank(address(proxy));
+        vm.expectRevert(abi.encodeWithSelector(AbstractCallback.CallbackNotAuthorized.selector, impostor, reactive));
+        executor.onLeaderSwap(impostor, swap);
+    }
+
+    function test_sameEventIsHandledOnce() public {
+        (address token,) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.Bought);
+        uint256 afterFirst = weth.balanceOf(follower);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.Duplicate);
+        assertEq(weth.balanceOf(follower), afterFirst, "no second buy");
+        assertEq(executor.openPositions(), 1);
+    }
+
+    // ---------------------------------------------------------------- pool and token checks
+
+    function test_skips_unregisteredCloneOfAPool() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        // Same V2Pair code over the same tokens, but not created by the factory.
+        swap.pool = address(new V2Pair(IUniswapV2Pair(pool).token0(), IUniswapV2Pair(pool).token1()));
+        uint256 before = weth.balanceOf(follower);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.NotFactoryPool);
+        assertEq(weth.balanceOf(follower), before, "no WETH leaves the owner");
+    }
+
+    // ---------------------------------------------------------------- owner
+
+    function test_setLimits_onlyOwner() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.maxPositions = 1;
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(WingmanExecutor.NotOwner.selector);
+        executor.setLimits(limits);
+
+        vm.expectEmit(address(executor));
+        emit WingmanExecutor.LimitsSet(limits);
+        _setLimits(limits);
+        (,,,, uint256 maxPositions) = executor.limits();
+        assertEq(maxPositions, 1);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /// @dev Deploys the launchpad, router and executor around the current WETH and factory, then gives the follower
+    ///      1 WETH approved to the executor.
+    function _rebuild() internal {
+        launchpad = new Launchpad(factory, weth);
+        router = new V2Router(factory, weth);
+        executor = _deployExecutor(factory);
+        hoax(follower, 1 ether);
+        weth.deposit{ value: 1 ether }();
+        vm.prank(follower);
+        weth.approve(address(executor), type(uint256).max);
+    }
+
+    /// @dev Rebuilds the market around a WETH at a chosen address, to control which side of each pair it is on.
+    function _useWethAt(address at) internal {
+        deployCodeTo("WETH.sol:WETH", at);
+        weth = WETH(at);
+        _rebuild();
+    }
+
+    /// @dev The follower deploys, so the follower is the owner.
+    function _deployExecutor(IUniswapV2Factory factory_) internal returns (WingmanExecutor) {
+        vm.prank(follower);
+        return new WingmanExecutor(
+            IPayable(payable(address(proxy))), reactive, weth, factory_, launchpad, DemoConfig.FEE_BPS, _testLimits()
+        );
+    }
+
+    function _testLimits() internal pure returns (WingmanExecutor.Limits memory) {
+        return WingmanExecutor.Limits({
+            maxPerTrade: 0.005 ether,
+            dailyCap: 0.05 ether,
+            minLeaderWeth: 0.001 ether,
+            maxDriftBps: 2000,
+            maxPositions: 3
+        });
+    }
+
+    function _setLimits(WingmanExecutor.Limits memory limits) internal {
+        vm.prank(follower);
+        executor.setLimits(limits);
+    }
+
+    function _launch(uint256 eth) internal returns (address token, address pool) {
+        hoax(market, eth);
+        (token, pool) = launchpad.launch{ value: eth }("Meme", "MEME");
+    }
+
+    /// @dev The leader buys through the router; returns the LeaderSwap that WingmanReactive would send for that Swap.
+    function _leaderBuys(address token, uint256 eth) internal returns (IWingmanExecutor.LeaderSwap memory) {
+        hoax(leader, eth);
+        uint256 out = router.buy{ value: eth }(token);
+        return _swapFor(factory.getPair(token, address(weth)), token, eth, 0, 0, out);
+    }
+
+    /// @dev A LeaderSwap given in WETH and token terms, put on the pool's token0 and token1 sides.
+    function _swapFor(address pool, address token, uint256 wethIn, uint256 tokenIn, uint256 wethOut, uint256 tokenOut)
+        internal
+        returns (IWingmanExecutor.LeaderSwap memory)
+    {
+        return address(weth) < token
+            ? _newSwap(pool, wethIn, tokenIn, wethOut, tokenOut)
+            : _newSwap(pool, tokenIn, wethIn, tokenOut, wethOut);
+    }
+
+    /// @dev Each swap gets its own eventId, txHash and logIndex, like distinct logs on chain.
+    function _newSwap(address pool, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out)
+        internal
+        returns (IWingmanExecutor.LeaderSwap memory)
+    {
+        ++nonce;
+        return IWingmanExecutor.LeaderSwap({
+            eventId: keccak256(abi.encode("event", nonce)),
+            txHash: bytes32(nonce),
+            logIndex: nonce,
+            pool: pool,
+            leader: leader,
+            amount0In: amount0In,
+            amount1In: amount1In,
+            amount0Out: amount0Out,
+            amount1Out: amount1Out
+        });
+    }
+
+    /// @dev Delivers the callback the way the callback proxy does and returns the status in CallbackHandled.
+    function _deliver(IWingmanExecutor.LeaderSwap memory swap) internal returns (IWingmanExecutor.Status) {
+        vm.recordLogs();
+        vm.prank(address(proxy));
+        executor.onLeaderSwap(reactive, swap);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = logs.length; i > 0; --i) {
+            Vm.Log memory log = logs[i - 1];
+            if (
+                log.emitter == address(executor) && log.topics.length > 0
+                    && log.topics[0] == IWingmanExecutor.CallbackHandled.selector
+            ) {
+                (, IWingmanExecutor.Status status) = abi.decode(log.data, (uint256, IWingmanExecutor.Status));
+                return status;
+            }
+        }
+        revert("no CallbackHandled");
+    }
+
+    function _assertStatus(IWingmanExecutor.Status actual, IWingmanExecutor.Status expected) internal pure {
+        assertEq(uint256(actual), uint256(expected), "status");
+    }
+
+    function _reserves(address pool, address token) internal view returns (uint256 tokenReserve, uint256 wethReserve) {
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pool).getReserves();
+        (tokenReserve, wethReserve) = token < address(weth) ? (reserve0, reserve1) : (reserve1, reserve0);
+    }
+
+    /// @dev Uniswap V2's getAmountOut: the largest output that keeps x * y >= k after the 0.3% input fee.
+    function _v2AmountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut) internal pure returns (uint256) {
+        uint256 amountInWithFee = amountIn * 997;
+        return amountInWithFee * reserveOut / (reserveIn * 1000 + amountInWithFee);
+    }
+}

@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-04-leader-exit-design.md`
 
+**執行方式（使用者定的）：** Native。第 1～7 步連續做完、不停下來問；第 5 步完成時交出 Fable 的審查指示，審查和第 6、7 步同時進行；第 9 步的廣播由使用者執行。
+
 ## Global Constraints
 
 - `pragma solidity 0.8.29;`；import 寫成 `import { X } from "...";`；每次 commit 前跑 `forge fmt`；`forge lint` 維持沒有輸出（關掉某條 lint 時用 `// forge-lint: disable-next-line(<rule>)` 並寫明為什麼安全）
@@ -198,7 +200,9 @@ function test_buy_atTheLimitsExtremes_stillPricesThePosition() public {
   - `_setLimits`：原本的檢查之後，`exitSlippageBps <= BPS`、`stopLossBps <= BPS`、`0 < takeProfitBps <= MAX_TAKE_PROFIT_BPS`
   - `_copyBuy`：Holding 檢查改看 `positionOf[token].tokens`；成交量改用 `_amountOut`；均價 `cost = amount * Q112 / out`，止盈價 `cost * (BPS + takeProfitBps) / BPS`、止損價 `cost * (BPS - stopLossBps) / BPS`，連同 `out` 存進 `positionOf[token]`（仍在任何轉帳之前）；`swap` 之後讀 `getReserves()`，再發 PositionOpened。事件移到外部呼叫之後要加 `reentrancy-events` 的 lint 註解，理由同 `onLeaderSwap`：池子和代幣都已對過工廠和發射平台
 - [ ] **Step 5: 改 DemoConfig、03、05、其他測試**
-  - DemoConfig：三個新常數，各一行理由；MAX_POSITIONS 的註解改成「leader 出場或 owner 平倉後倉位就關閉」
+  - DemoConfig：三個新常數，各一行理由；MAX_POSITIONS 的註解改成「leader 出場或 owner 平倉後倉位就關閉」；
+    REACTIVE_FUNDING 的註解改成：一輪（leader 買、跟買、leader 賣、出場）WingmanReactive 約反應八次（Swap、PositionOpened、
+    幾筆 Sync、Transfer、PositionClosed），約 0.1 lREACT，1 lREACT 約夠八輪；實際用量第 9 步量
   - 03：Limits 帶三個新欄位
   - 05：「positions do not close in this version」改成「還有倉位的幣會被 Holding 擋下，所以每次試跑發新幣」
   - EndToEnd、DeployScripts：`executor.positionOf(token)` 改成解構第一個值
@@ -271,6 +275,8 @@ function test_exit_belowSlippage_keepsThePositionAndCanExitLater() public {
 ```
 - `test_exit_worksWithWethAsToken1`：`_useWethAt(address(type(uint160).max))`、買進、`_deliverExit(_exitAt(token, pool))` → Exited、follower 的 WETH 增加、`_held(token) == 0`
 - `test_exit_sellsWhenOutEqualsTheMinimum`：exitSlippageBps 設 0、基準等於現在的儲備量（minOut 剛好等於 out）→ Exited
+- `test_exit_withoutBenchmark_doesNotSell`：exit 的 reserve0、reserve1 都是 0（算出的基準量是 0，minOut 會變成 0）→ ExitSlippage，
+  倉位和 follower 的 WETH 都不變。NatSpec：正常流程不會送出 0，但這是資金路徑，沒有基準就不賣
 - `test_exit_withoutPosition_isNoPosition`：沒買過的幣 → NoPosition；買進、出場（Exited）後再送一個新的 exit → NoPosition
 - `test_exit_sameEventIsHandledOnce`：同一個 exit 送兩次 → Exited、Duplicate
 - `test_exit_onlyFromCallbackProxy`、`test_exit_onlyFromWingmanReactive`：照 `test_callback_onlyFromCallbackProxy`、`test_callback_onlyFromWingmanReactive`，改呼叫 `onExit`
@@ -339,7 +345,7 @@ function test_demoNumbers_exitSlippageDefaultCoversFourTimesTheLeader() public {
   Expected: 編譯失敗（沒有 `onExit`、`closePosition`、`NothingToClose`、`BelowMinWethOut`）
 - [ ] **Step 3: 實作**
   - `IWingmanExecutor` 加 `onExit`（NatSpec：callback proxy 填入 WingmanReactive 的地址；executor 只收 proxy 送來、且是這個 sender 的）
-  - `WingmanExecutor`：`onExit`；`_exit` 照 spec「executor」一節的 1～5 步，第 4 步的基準先依 `wethIs0` 把 `exit.reserve0/1` 換成（WETH、代幣）儲備量，`minOut = _amountOut(tokens, tokenBench, wethBench) * (BPS - exitSlippageBps) / BPS`；`closePosition`；`_quoteSale`、`_sell`。NatSpec 寫明：這一版不看 kind（Reactive 只送 LeaderExit），止盈止損的現價複查是下一項
+  - `WingmanExecutor`：`onExit`；`_exit` 照 spec「executor」一節的 1～5 步，第 4 步的基準先依 `wethIs0` 把 `exit.reserve0/1` 換成（WETH、代幣）儲備量，`benchOut = _amountOut(tokens, tokenBench, wethBench)`；`benchOut == 0` → ExitSlippage；`minOut = benchOut * (BPS - exitSlippageBps) / BPS`；`closePosition`；`_quoteSale`、`_sell`。NatSpec 寫明：這一版不看 kind（Reactive 只送 LeaderExit），止盈止損的現價複查是下一項
   - `RecordingExecutor` 加上 Interfaces 列的成員
 - [ ] **Step 4: 跑測試**
   Run: `forge test --match-contract WingmanExecutorTest -vv`
@@ -347,7 +353,7 @@ function test_demoNumbers_exitSlippageDefaultCoversFourTimesTheLeader() public {
 - [ ] **Step 5: 確認 EXIT_SLIPPAGE_BPS**：4 倍情境的斷言若失敗，把 DemoConfig 改成它印出的進位值，並在 spec 的「Demo 數字」記下實測值；沒失敗就只記實測值
 - [ ] **Step 6: 跑全部測試**
   Run: `forge test`
-  Expected: 92 passed、2 skipped
+  Expected: 93 passed、2 skipped
 - [ ] **Step 7: fmt、lint、commit** `feat: follow the leader out of a position and let the owner close one by hand`
 
 ### Task 4: WingmanReactive 追蹤持倉、請求出場
@@ -484,7 +490,7 @@ function test_erc20TransferLayoutMatchesTheStandard() public {
 - [ ] **Step 3: 實作 `WingmanReactive`**：照 Interfaces 和上面的分派說明；合約的 NatSpec 改成「跟買、也跟著出場」；`react()` 的 NatSpec 指向 leader-exit 的 spec
 - [ ] **Step 4: 跑全部測試**
   Run: `forge test -vv --match-contract WingmanReactiveTest`，再 `forge test`
-  Expected: 前者印出三條路徑的 react() gas；後者 102 passed、2 skipped
+  Expected: 前者印出三條路徑的 react() gas；後者 103 passed、2 skipped
 - [ ] **Step 5: fmt、lint、commit** `feat: track held pools and request the exit when the leader moves a held token out`
 
 ### Task 5: EndToEnd：完整出場迴圈
@@ -535,8 +541,19 @@ function test_leaderExit_isFollowedThroughTheLoop() public {
   Expected: 7 passed。某一輪的預期不對時，先對照 test-lib 的規則再改測試：回調發出的 log 下一輪才處理；`react()` 裡新增的訂閱在那一輪結束時生效
 - [ ] **Step 3: 跑全部測試**
   Run: `forge test`
-  Expected: 106 passed、2 skipped
+  Expected: 107 passed、2 skipped
 - [ ] **Step 4: fmt、lint、commit** `test: follow a leader exit through the whole loop`
+- [ ] **Step 5: 寫審查指示、交給使用者**（審查的五個函式到這裡已定案；Fable 和第 6、7 步同時進行，Fable 只讀、只列問題）
+  寫進 `.superpowers/sdd/2026-12-04-leader-exit/review-brief.md`（git 不追蹤），並在對話裡貼出全文給使用者轉貼：
+  - 範圍：`WingmanExecutor` 的 `onExit`、`_exit`、`closePosition`、`_quoteSale`、`_sell`（spec「executor」一節；
+    相關型別在 `IWingmanExecutor`）
+  - 要看的點：錢只能去 OWNER、WETH 不停在 executor；先改狀態再對外呼叫；回調條件不符 return、不 revert；`wethIs0` 和基準儲備量的方向；
+    基準量是 0 不賣；minOut 的算式和 exitSlippageBps 的邊界；倉位數和 Position 的增減；每次賣出都發 PositionClosed；
+    重送、手動平倉後才到的回調
+  - 跑測試要用自己的輸出資料夾，不和主視窗同時寫 `out/`、`cache/`：
+    `forge test --match-contract WingmanExecutorTest --out /tmp/fable-out --cache-path /tmp/fable-cache`
+  - 不改檔、不 commit；結果列成清單，每條附檔名行號、會出什麼事、建議怎麼修
+  交出指示後不等結果，直接做第 6 步
 
 ### Task 6: 腳本 07 和共用的預演工具
 
@@ -583,7 +600,7 @@ emit log_named_uint("exit callback gas on the fork", exitGas);
 - [ ] **Step 3: 實作** `Rehearsal`、07，改 06
 - [ ] **Step 4: 跑本機和 fork 測試**
   Run: `forge test && forge test --match-contract DeployScriptsTest --fork-url base_sepolia`
-  Expected: 本機 106 passed、2 skipped；fork 上 Base Sepolia 那個測試通過，印出跟買和出場的回調 gas
+  Expected: 本機 107 passed、2 skipped；fork 上 Base Sepolia 那個測試通過，印出跟買和出場的回調 gas
 - [ ] **Step 5: fmt、lint、commit** `feat: add step 07, the leader's sell, with a rehearsal of the exit`
 
 ### Task 7: trace.sh 支援出場、`--status` 顯示 TOKEN 的倉位
@@ -592,14 +609,23 @@ emit log_named_uint("exit callback gas on the fork", exitGas);
 - Modify: `script/trace.sh`
 
 **Interfaces:**
-- Consumes: `positionOf(address)(uint256,uint256,uint256)`（executor）、`poolOf(address)(address)`（WingmanReactive）、`limits()` 的八個 uint256、`rnk_getFilters` 的格式（spec「腳本和 trace」）
+- Consumes: `positionOf(address)(uint256,uint256,uint256)`（executor）、`poolOf(address)(address)`、`LEADER()(address)`（WingmanReactive）、`limits()` 的八個 uint256、`rnk_getFilters` 的格式（spec「腳本和 trace」：`{Uid, ChainId, Contract, Topics[4], Configs[{Contract, RvmId, Active}]}`，萬用字元是 null）
 
 - [ ] **Step 1: 改 trace.sh**
   - `STATUS_NAMES` 補 `Exited NoPosition ExitSlippage`
   - `limits()` 的回傳型別改成八個 uint256
   - 標籤：`trace_one` 的「Leader buy」、`--recent` 的表頭「Leader buy (Base Sepolia)」和最後一行的「Leader buy -> callback」都改成「Leader trade」；檔頭的用法說明一併改
   - 來源交易的提示：收據裡既沒有 Swap 也沒有 Transfer（`cast sig-event "Transfer(address,address,uint256)"`）才印「this transaction emitted no Swap and no Transfer, so there is no leader trade in it to follow」
-  - `--status`：`rnk_getFilters` 只抓一次（存進 `mktemp` 的暫存檔，結束時刪掉），訂閱那一行和新的一行共用。.env 有 TOKEN 時多一行「Position in TOKEN」：
+  - `--status`：`rnk_getFilters` 只抓一次（存進 `mktemp` 的暫存檔，結束時刪掉），訂閱的檢查和 TOKEN 那一行共用
+  - 原本的「Subscription」一行（只看 WingmanReactive 現有的訂閱是否都 Active，少了一個也看不出來）換成四行，各自要找到條件相符、
+    而且 WingmanReactive 的 config 是 Active 的 filter；ChainId 都是 84532，leader 從 WingmanReactive 的 `LEADER()` 讀：
+    - 「Leader buys」：Contract null、Topics `[Swap, null, leader, null]`
+    - 「Leader exits」：Contract null、Topics `[Transfer, leader, null, null]`
+    - 「Positions opened」：Contract = EXECUTOR、Topics `[PositionOpened, null, null, null]`
+    - 「Positions closed」：Contract = EXECUTOR、Topics `[PositionClosed, null, null, null]`
+    找不到 → PROBLEM「not registered (deployed moments ago, or setExecutor not run)」；找到但不是 Active → PROBLEM
+    「inactive: WingmanReactive owes lREACT」。topic0 用 `cast sig-event` 算
+  - .env 有 TOKEN 時多一行「Position in TOKEN」：
     - 讀不到 executor 的 `positionOf(TOKEN)` → PROBLEM「cannot read positionOf(TOKEN) on the executor」
     - 持有量是 0 → OK「none (not bought yet, or already exited)」
     - WingmanReactive 的 `poolOf(TOKEN)` 是 0 → PROBLEM「the executor holds <量> but WingmanReactive has not seen PositionOpened yet: wait a few seconds before step 07」
@@ -609,14 +635,15 @@ emit log_named_uint("exit callback gas on the fork", exitGas);
   - `bash -n script/trace.sh`：沒有輸出
   - `bash script/trace.sh 0xcc56e890cbc4aa64913a22f28761da23f288cc5c3edd74a82d3bd4ccdbfcad8e`：三跳都在、標籤是 Leader trade、狀態 Bought
   - `bash script/trace.sh --recent 1`：列出同一筆
-  - `bash script/trace.sh --status`：對著還在鏈上的 12/4 舊部署跑，原本的檢查照舊；「Follower's WETH」和「Position in TOKEN」會是 PROBLEM（舊 executor 的 `limits()` 只回五個值、`positionOf` 只回一個），這是預期的，新部署上的完整檢查在 Task 9
+  - `bash script/trace.sh --status`：對著還在鏈上的 12/4 舊部署跑，「Leader buys」OK；「Leader exits」「Positions opened」
+    「Positions closed」是 PROBLEM（舊版沒有這些訂閱）；「Follower's WETH」和「Position in TOKEN」也是 PROBLEM（舊 executor 的
+    `limits()` 只回五個值、`positionOf` 只回一個）。這些都是預期的，新部署上的完整檢查在 Task 9
 - [ ] **Step 3: commit** `feat: trace exits and show whether WingmanReactive tracks TOKEN`
 
-### Task 8: 更新 CLAUDE.md、上測試網前的審查
+### Task 8: 更新 CLAUDE.md、修審查找到的問題
 
 **Files:**
-- Modify: `CLAUDE.md`
-- Create（git 不追蹤）：`.superpowers/sdd/2026-12-04-leader-exit/review-brief.md`
+- Modify: `CLAUDE.md`；審查找到的問題所在的檔案
 
 - [ ] **Step 1: 更新 CLAUDE.md**（內容照 spec，用中文）
   - 目錄地圖：`script/` 加 `Rehearsal.sol`（06、07 預演共用：狀態名稱、從 log 讀 CallbackHandled 的狀態）；mocks 加「發 Transfer 的假代幣」
@@ -628,8 +655,8 @@ emit log_named_uint("exit callback gas on the fork", exitGas);
   - 待決定：刪掉「出場賣單的最低收到量」；「取消訂閱當作停止跟單」那條改成在止盈止損那一項決定
   - 進度：止盈止損那一項的說明改成剩下的工作（比價觸發、冷卻、現價複查、Reactive 的 WETH 地址）；README、影片那一項加 spec「給 README 和影片」的兩點。這一項先不勾，Task 9 跑通才勾
 - [ ] **Step 2: commit** `docs: record the exit rules and limits in the project guide`
-- [ ] **Step 3: 寫審查指示**（給使用者貼到 Fable 視窗；Fable 只讀、只列問題）：範圍只有 `onExit`、`_exit`、`closePosition`、`_quoteSale`、`_sell`；要看的點：錢只能去 OWNER、WETH 不停在 executor；先改狀態再對外呼叫；回調條件不符 return、不 revert；`wethIs0` 和基準儲備量的方向；minOut 的算式和 exitSlippageBps 的邊界；倉位數和 Position 的增減；每次賣出都發 PositionClosed；重送、手動平倉後才到的回調。附上怎麼跑相關測試（`forge test --match-contract WingmanExecutorTest`）
-- [ ] **Step 4: 等審查結果，逐條核實後修**：真的問題先寫會失敗的測試再修，每條一個 commit（`fix: …`）；不同意的寫明理由回給使用者
+- [ ] **Step 3: 修審查找到的問題**（第 5 步交出的審查；結果還沒回來就先做 Step 1、2，再等）：逐條核實，真的問題先寫會失敗的測試再修，
+  每條一個 commit（`fix: …`）；不同意的寫明理由回給使用者
 
 ### Task 9: 測試網檢查點（使用者廣播，我在每步之間模擬和檢查）
 
@@ -649,7 +676,7 @@ forge script script/02_DeployReactive.s.sol --rpc-url lasna        --account fol
 forge script script/03_DeployExecutor.s.sol --rpc-url base_sepolia --account follower --broadcast --slow
 forge script script/04_SetExecutor.s.sol    --rpc-url lasna        --account follower --broadcast --slow
 ```
-  04 之後 `bash script/trace.sh --status` 全部 OK（TOKEN 還是舊的幣，新 executor 沒有它的倉位，那一行顯示 none）；再跑
+  04 之後 `bash script/trace.sh --status` 全部 OK：四個固定訂閱都 Active（TOKEN 還是舊的幣，新 executor 沒有它的倉位，那一行顯示 none）；再跑
 ```
 forge script script/05_Launch.s.sol         --rpc-url base_sepolia --account market   --broadcast --slow
 ```
@@ -664,5 +691,5 @@ forge script script/06_LeaderBuy.s.sol      --rpc-url base_sepolia --account lea
 forge script script/07_LeaderSell.s.sol     --rpc-url base_sepolia --account leader   --broadcast --slow
 ```
   → `bash script/trace.sh <07 的交易雜湊>` 三跳都在、Exited；`--status` 的「Position in TOKEN」變成 none
-- [ ] **Step 7: 記錄**：spec 新增「實測結果」：合約地址和部署交易、兩條流程的三個交易雜湊和延遲、follower 的 WETH 前後、實收費用（WingmanReactive 在請求出場那一塊前後的 lREACT 差；executor 在出場回調那一塊前後的 ETH 差）、預演量到的出場回調 gas
+- [ ] **Step 7: 記錄**：spec 新增「實測結果」：合約地址和部署交易、兩條流程的三個交易雜湊和延遲、follower 的 WETH 前後、實收費用（WingmanReactive 在請求出場那一塊前後的 lREACT 差；executor 在出場回調那一塊前後的 ETH 差）、預演量到的出場回調 gas；一整輪（買進到出場）WingmanReactive 用掉多少 lREACT（06 前、出場後的餘額差），據此核對 DemoConfig 裡 REACTIVE_FUNDING 的「約夠八輪」，並提醒使用者止盈止損重新部署前要不要多領
 - [ ] **Step 8: 勾掉 CLAUDE.md 的這一項；commit** spec、CLAUDE.md、`broadcast/` 的部署紀錄：`docs: record the testnet run of the leader exit`；告訴使用者可以 /clear

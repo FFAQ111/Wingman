@@ -52,6 +52,11 @@
   - `trace.sh --status` 顯示 Reactive 是否已在追蹤 TOKEN、那個池子的 Sync 訂閱是否生效；測試網上看到之後才跑 07
   - 實作完成、上測試網之前審查一次，只看 `onExit`、`closePosition` 和共用的賣出函式
   - 「我做的決定」八點都同意
+- 計畫審查後補的：
+  - `--status` 逐一檢查四個固定訂閱，都 Active 才算 OK
+  - 審查指示在 EndToEnd 測試完成時就交出，和 07、trace 同時進行
+  - `onExit` 用 payload 儲備量算出的基準量是 0 時回 ExitSlippage、不賣
+  - 執行方式 Native，第 1～7 步連續做完
 - 先前就定好的（CLAUDE.md）：leader 把幣轉出 → 全部跟著出場；訂閱任何代幣的 Transfer、topic1（付款人）= leader，
   只處理有倉位的幣，持倉狀態從 executor 的事件得知；賣出時把代幣轉進池子，WETH 直接給 owner；
   router 加 `sell(token, minOut)`、`buy` 加 minOut、IWETH 補 withdraw
@@ -123,8 +128,9 @@ function closePosition(address token, uint256 minWethOut) external;  // onlyOwne
 1. eventId 處理過 → Duplicate；沒處理過就標記
 2. 這個代幣沒有倉位 → NoPosition
 3. pool = `FACTORY.getPair(token, WETH)`；WETH 在哪一邊：`address(WETH) < token` 就是 token0
-4. 用池子現在的儲備量算整個倉位能換多少 WETH（out）；用 payload 的儲備量算基準量（bench），
-   minOut = bench × (10,000 − exitSlippageBps) ÷ 10,000。out 是 0 或低於 minOut → ExitSlippage，倉位不動
+4. 用池子現在的儲備量算整個倉位能換多少 WETH（out）；用 payload 的儲備量算基準量（bench）。bench 是 0（payload 的儲備量是 0，
+   minOut 會變成 0，等於沒有保護）→ ExitSlippage；否則 minOut = bench × (10,000 − exitSlippageBps) ÷ 10,000。
+   out 是 0 或低於 minOut → ExitSlippage，倉位不動
 5. 刪倉位、倉位數減一、發 PositionClosed，再把代幣轉進池子、`swap(…, OWNER, "")` → Exited
 
 這一項 executor 不看 kind：Reactive 只會送 LeaderExit。止盈止損的現價複查下一項才加。
@@ -186,6 +192,9 @@ function closePosition(address token, uint256 minWethOut) external;  // onlyOwne
   停止廣播後假扮 callback proxy 呼叫 `onExit(REACTIVE, Exit{…, LeaderExit})`，不是 Exited 就 revert、什麼都不廣播；印出回調 gas
 - demo 腳本的 minOut 一律傳 0：測試網上的 demo 帳號不需要防夾，minOut 的行為由測試涵蓋
 - DeployScripts 測試：07 加進「拒絕錯的鏈」；Base Sepolia fork 測試在 06 之後接著跑 07，確認 Exited、倉位清掉、owner 收到 WETH
+- `trace.sh --status` 的訂閱檢查改成逐一列出四個固定訂閱（leader 的 Swap、leader 的 Transfer、executor 的 PositionOpened、
+  PositionClosed），每個都要找得到、而且是 Active。原本只看「現有的訂閱是否都 Active」，少了一個也看不出來：PositionOpened 的訂閱
+  沒生效時，買進照常、出場卻永遠不會發生
 - `trace.sh --status` 多一行「TOKEN 的倉位」：executor 的 `positionOf(TOKEN)`、WingmanReactive 的 `poolOf(TOKEN)`
   （Lasna），以及 `rnk_getFilters` 裡有沒有「ChainId 84532、Contract = 那個池子、Topics[0] = Sync」的訂閱且 WingmanReactive
   的 config 是 Active（每筆 filter 的格式：`{Uid, ChainId, Contract, Topics[4], Configs[{Contract, RvmId, Active}]}`，
@@ -243,7 +252,8 @@ function closePosition(address token, uint256 minWethOut) external;  // onlyOwne
 3. 兩條流程的交易雜湊、合約地址、實收費用記進這份文件
 
 上測試網之前先審查一次（Fable 視窗，主視窗寫好要貼過去的指示）：只看 `onExit`、`closePosition` 和共用的賣出函式，
-這一項新增的兩條把錢送出去的路徑。
+這一項新增的兩條把錢送出去的路徑。這幾個函式在 EndToEnd 測試完成時就定案，所以審查指示在那時交出，和腳本、trace 的工作同時進行；
+Fable 跑測試時用自己的 `--out`、`--cache-path`，不和主視窗搶同一個編譯資料夾。
 - 資金夠：market 約 0.028 ETH（01 約 0.00006 + 一個池子 0.001）；follower 約 0.034 ETH，lREACT 約 0.94 + 舊合約領回約 0.98；
   leader 約 0.0099 ETH。Reactive 這一版每個 Sync、每筆 leader 轉出、每個 executor 事件都要付一次 react()（約 0.013 lREACT）
 

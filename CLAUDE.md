@@ -41,9 +41,11 @@ script/
 test/
   EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
   WingmanExecutor.t.sol    executor 的單元測試（直接假扮 callback proxy）
+  WingmanReactive.t.sol    WingmanReactive 的單元測試（reactive-test-lib@omni，假池子發 Swap、假 executor 記錄回調）
   DemoMarket.t.sol         測試市場的單元測試
   UniswapV2Layout.t.sol    Swap / Sync 的 topic 寫死成主網值
-  mocks/                   測試用替身：WETH9、會回呼池子的重入代幣、假 callback proxy、假池子
+  mocks/                   測試用替身：WETH9、會回呼池子的重入代幣、假 callback proxy、假池子、
+                           發 Swap 的假池子、記錄回調的假 executor
 ```
 
 ## 常用指令
@@ -102,6 +104,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
     但每個假事件仍要付一次回調費，累積起來足以耗盡預付費用、讓服務停擺
   - 白名單發射平台誰都能發幣：有人可以發自己的幣、替 leader 買一點（剛好超過門檻），讓我們跟買、占滿持倉名額，
     之後真正的跟單都會被 MaxPositions 擋下
+  - leader 直接收 WETH 的賣單也會通過 Reactive 的形狀篩選，到 executor 才判成 NotBuy，每次多付一筆回調費
+    （要等 PairCreated 那一項才省得掉）
 
 ## 交易方式
 - executor 不經過 router，直接對池子交易：
@@ -146,6 +150,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   池子流動性和示範金額都要配合。Coinbase 水龍頭每次 0.0001 ETH、24 小時最多 0.1 ETH
 - 測試網重複試跑時，每次都用新發的幣：同一個幣已有倉位會被 Holding 擋下，而這一版的倉位不會關閉；
   持倉滿了（MaxPositions）就用 setLimits 調高上限
+- 重新部署時，舊的 WingmanReactive 只要還有 lREACT 就會繼續回調舊 executor：先用 withdraw 提光它的 lREACT（讓它停擺），
+  用 withdrawEth 領回舊 executor 的 ETH，再撤銷舊 executor 的 WETH 授權
 
 ## 安全規則
 - 私鑰存在 Foundry keystore，有三個帳號：follower、leader、market。你不讀、不印、不要求我貼出來。
@@ -166,7 +172,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 12/4 前（第一版）：
 - [x] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
 - [x] executor 買進
-- [ ] Reactive 訂閱 Swap、請求回調（計畫：docs/superpowers/plans/2026-12-04-reactive-swap.md，下一步照計畫實作）
+- [x] Reactive 訂閱 Swap、請求回調
 - [ ] EndToEnd 買進測試（含兩個 eventId 測試）
 - [ ] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
       （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）。

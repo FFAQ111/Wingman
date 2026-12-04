@@ -16,7 +16,7 @@ contract WingmanReactive is AbstractReactive {
     ///         130,000 comes out of it.
     uint64 public constant CALLBACK_GAS_LIMIT = 1_000_000;
 
-    /// @notice The deployer (the follower): the only account that sets the executor.
+    /// @notice The deployer (the follower): the only account that sets the executor and withdraws lREACT.
     address public immutable OWNER;
     /// @notice Where the leader trades and the executor lives (Base Sepolia, 84532).
     uint256 public immutable TRADING_CHAIN_ID;
@@ -102,6 +102,18 @@ contract WingmanReactive is AbstractReactive {
         require(executor_ != address(0), ZeroAddress());
         executor = executor_;
         emit ExecutorSet(executor_);
+    }
+
+    /// @notice Sends leftover fee lREACT back to the owner, e.g. before redeploying: with nothing left to pay its
+    ///         fees, this contract stops reacting. The owner is the only recipient.
+    function withdraw(uint256 amount) external onlyOwner {
+        _pay(payable(OWNER), amount);
+    }
+
+    /// @notice Pays what this contract owes the system contract. While it owes, the network pauses its
+    ///         subscriptions; once the contract holds enough lREACT again, anyone may call this.
+    function coverDebt() external {
+        _coverDebt();
     }
 
     function _onlyOwner() private view {

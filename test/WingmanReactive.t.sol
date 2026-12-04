@@ -3,6 +3,7 @@ pragma solidity 0.8.29;
 
 import { console2 } from "forge-std/Test.sol";
 import { AbstractPayer } from "@reactive/src/base/AbstractPayer.sol";
+import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { IReactive } from "@reactive/src/interfaces/IReactive.sol";
 import { ISubscriptionService } from "@reactive/src/interfaces/ISubscriptionService.sol";
 import { ISystemContract } from "@reactive/src/interfaces/ISystemContract.sol";
@@ -249,6 +250,49 @@ contract WingmanReactiveTest is ReactiveTest {
         vm.prank(follower);
         vm.expectRevert(WingmanReactive.ExecutorAlreadySet.selector);
         fresh.setExecutor(another);
+    }
+
+    // ---------------------------------------------------------------- fees
+
+    function test_withdraw_onlyOwner_onlyToOwner() public {
+        hoax(follower, 1 ether);
+        WingmanReactive funded = new WingmanReactive{ value: 1 ether }(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+        assertEq(address(funded).balance, 1 ether, "funded at deployment");
+        address stranger = makeAddr("stranger");
+
+        vm.prank(stranger);
+        vm.expectRevert(WingmanReactive.NotOwner.selector);
+        funded.withdraw(1 ether);
+
+        vm.prank(follower);
+        funded.withdraw(0.4 ether);
+        assertEq(follower.balance, 0.4 ether, "paid to the owner");
+        assertEq(address(funded).balance, 0.6 ether);
+    }
+
+    /// Out of lREACT, WingmanReactive owes its react() fee and the network pauses its subscription. Once it holds
+    /// lREACT again, anyone can cover the debt and reacting resumes.
+    function test_coverDebt_clearsDebtAndReactingResumes() public {
+        IPayable system = IPayable(payable(Config.SYSTEM_CONTRACT));
+        vm.txGasPrice(1 gwei);
+        _swap(pool, IN, 0, 0, OUT, leader);
+        _react(FeeMode.Metered); // reactive holds no lREACT
+        uint256 owed = system.debt(address(reactive));
+        assertGt(owed, 0, "the react() fee became debt");
+
+        _swap(pool, IN, 0, 0, OUT, leader);
+        _react(FeeMode.Subsidized);
+        assertEq(_callbackRequests(), 0, "paused while in debt");
+
+        vm.deal(address(reactive), 1 ether);
+        vm.prank(makeAddr("anyone"));
+        reactive.coverDebt();
+        assertEq(system.debt(address(reactive)), 0, "debt covered");
+        assertEq(address(reactive).balance, 1 ether - owed, "paid from its own balance");
+
+        _swap(pool, IN, 0, 0, OUT, leader);
+        _react(FeeMode.Subsidized);
+        assertEq(_callbackRequests(), 1, "reacting resumes");
     }
 
     // ---------------------------------------------------------------- helpers

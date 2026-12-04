@@ -149,8 +149,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 部署出來的地址存在 .env，腳本之間靠它傳遞（forge 會自動讀 .env，終端機指令要先 source）；最後抄進 README
 - .env 不放私鑰；RPC 網址如果含 API key，.env 一樣不能 commit
 - 取得測試幣、水龍頭的步驟寫在 README
-- 測試幣很少（2026-12-04 領完）：follower 約 0.002 ETH + 2 lREACT、market 0.005 ETH、leader 0.002 ETH，
-  池子流動性和示範金額都要配合。Coinbase 水龍頭每次 0.0001 ETH、24 小時最多 0.1 ETH
+- 測試幣（2026-12-04 領完當天額度）：follower 約 0.035 ETH + 2 lREACT、market 0.03 ETH、leader 0.01 ETH，
+  池子流動性和示範金額都要配合（DemoConfig）。Coinbase 水龍頭每次 0.0001 ETH、24 小時最多 0.1 ETH
 - 測試網重複試跑時，每次都用新發的幣：同一個幣已有倉位會被 Holding 擋下，而這一版的倉位不會關閉；
   持倉滿了（MaxPositions）就用 setLimits 調高上限
 - 重新部署時，舊的 WingmanReactive 只要還有 lREACT 就會繼續回調舊 executor：先用 withdraw 提光它的 lREACT（讓它停擺），

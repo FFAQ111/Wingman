@@ -138,3 +138,25 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 每完成一個階段就自己 commit，附英文訊息
 - 跨鏈介面只定義在 IWingmanExecutor：payload 用 abi.encodeCall 組，訂閱用事件的 .selector；池子的事件從 IUniswapV2 繼承。改了簽名會直接編譯失敗。
 - 有一個測試把 Swap、Sync 的 topic0 和收款人位置（topic2）寫死成 Uniswap V2 主網的值，確保搬主網時訂閱還對得上
+
+## 進度
+- 每做完一項：勾掉、commit，然後告訴我可以 /clear。開新對話從第一個沒勾的開始。
+- 標 Fable 的項目在另一個 Fable 視窗做：主視窗寫好要貼過去的指示；審查時 Fable 只讀、只列問題，改由主視窗做；兩個視窗不要同時改檔案或 commit。
+
+12/4 前（第一版）：
+- [ ] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
+- [ ] executor 買進
+- [ ] Reactive 訂閱 Swap、請求回調
+- [ ] EndToEnd 買進測試（含兩個 eventId 測試）
+- [ ] 部署前審查 executor 和 Reactive（Fable）
+- [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」
+
+12/6 前：
+- [ ] leader 轉出 → 全部出場
+- [ ] 止盈止損（動態訂閱 Sync、冷卻時間）
+- [ ] README、架構圖、demo 影片（Fable）
+
+待決定：
+- CallbackHandled 要不要帶來源 txHash、logIndex（寫 executor 時；帶的話 trace 用 bash＋cast）
+- 止損用觸發價當最少收到量，暴跌時可能賣不掉（做止盈止損時）
+- 交件前：CLAUDE.md 要不要翻成英文

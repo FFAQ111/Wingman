@@ -11,7 +11,7 @@
   - Usefulness
   - Craft：程式好讀、demo 能跑、文件能讓別人重現
 - 提交：公開 repo、合約地址、「來源事件 → Reactive → 回調」完整流程的交易雜湊、3 分鐘內的 demo 影片。
-  地址和交易雜湊以最終部署為準：止盈止損那一項會給 PositionOpened 加欄位，要重新部署
+  地址和交易雜湊以最終部署為準：介面在 leader 出場那一項已定成最終版，止盈止損改的是邏輯，仍要重新部署
 - 原則：核心迴圈越簡單越好，不要堆流程，不加任何鏈下 bot 或伺服器
 
 ## 產品
@@ -32,20 +32,22 @@ src/
     IWETH.sol              WETH9 的 deposit（demo 用；測試網用預部署的 WETH）
     ILaunchpad.sol         白名單發射平台的 isLaunched（防貔貅盤）
   demo/                    測試市場（0.8.29 自己寫的最小版）：MemeToken（迷因幣）、Launchpad（發射平台）、
-                           V2Factory / V2Pair（工廠、池子）、給 leader 用原生 ETH 買的最小 V2Router
+                           V2Factory / V2Pair（工廠、池子）、讓 demo 帳號用原生 ETH 買賣的最小 V2Router
 script/
   Config.sol               固定常數，每個附官方來源
   DemoConfig.sol           demo 的金額和限額（自己選的數字，測試和部署腳本共用，WingmanExecutor.t.sol 驗證）
-  01_*.s.sol …             依部署順序編號
+  Rehearsal.sol            06、07 預演共用：狀態名稱、從 log 讀出 CallbackHandled 的狀態
+  01_*.s.sol …             依部署順序編號；06 leader 買進、07 leader 賣出，廣播前都先在 fork 上預演回調
   trace.sh                 追蹤完整流程、量延遲（bash＋cast，靠 CallbackHandled 裡的來源 txHash 串起來）
 test/
   EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
   WingmanExecutor.t.sol    executor 的單元測試（直接假扮 callback proxy）
-  WingmanReactive.t.sol    WingmanReactive 的單元測試（reactive-test-lib@omni，假池子發 Swap、假 executor 記錄回調）
+  WingmanReactive.t.sol    WingmanReactive 的單元測試（reactive-test-lib@omni，假池子發 Swap 和 Sync、假代幣發 Transfer、
+                           假 executor 記錄回調並發持倉事件）
   DemoMarket.t.sol         測試市場的單元測試
-  UniswapV2Layout.t.sol    Swap / Sync 的 topic 寫死成主網值
+  UniswapV2Layout.t.sol    Swap / Sync 的 topic 寫死成主網值，ERC-20 Transfer 照標準
   mocks/                   測試用替身：WETH9、會回呼池子的重入代幣、假 callback proxy、假池子、
-                           發 Swap 的假池子、記錄回調的假 executor
+                           發 Swap 和 Sync 的假池子、發 Transfer 的假代幣、記錄回調並能發持倉事件的假 executor
 ```
 
 ## 常用指令
@@ -55,7 +57,8 @@ forge test -vv
 forge test --match-test <名稱> -vvvv     # 單一測試，看完整呼叫過程
 forge test --gas-report
 bash script/trace.sh <交易雜湊>
-bash script/trace.sh --status          # 06 之前、每次改 .env 之後：訂閱、接線、手續費、WETH
+bash script/trace.sh --status          # 06 之前、每次改 .env 之後：四個訂閱、接線、手續費、WETH；
+                                      # 07 之前：TOKEN 的倉位要已被 Reactive 追蹤、Sync 訂閱生效
 bash script/trace.sh --recent 10
 # 部署前模擬（不需要私鑰，你可以自己跑）：
 forge script script/<NN>_<步驟>.s.sol --rpc-url <base_sepolia 或 lasna> --sender <地址>
@@ -83,7 +86,10 @@ forge script script/<NN>_<步驟>.s.sol --rpc-url <base_sepolia 或 lasna> --sen
 ## 偵測規則
 Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from）和附帶的 ETH（value）。
 - 買進：訂閱任何 V2 池子的 Swap 事件，條件是 topic2（收款人 to）= leader。原生 ETH 買也抓得到；空投、投毒、直接轉帳不會產生 Swap。
-- 賣出：訂閱任何代幣的 Transfer，條件是 topic1（付款人）= leader，只處理我們有倉位的幣（持倉狀態從 executor 的事件得知）。
+- 賣出：訂閱任何代幣的 Transfer，條件是 topic1（付款人）= leader。只處理我們有倉位、而且金額大於 0 的
+  （任何人都能對 leader 做 0 元 transferFrom，地址投毒用的就是這招）。持倉狀態從 executor 的 PositionOpened／
+  PositionClosed 得知（setExecutor 時訂閱）；持倉期間動態訂閱那個池子的 Sync，記住最新儲備量（起始值是
+  PositionOpened 帶的跟買後儲備量：跟買那筆的 Sync 和 PositionOpened 同一筆交易，訂閱來不及生效），放進出場回調當基準
 - executor 回調抵達時要檢查：
   1. 池子是工廠登記的真池子：factory.getPair(pool.token0(), pool.token1()) == pool，排在所有轉帳之前
      （池子地址就是發出 Swap 的合約，誰都能發假的；沒驗就轉 WETH 等於送給攻擊者）。再從池子讀出哪邊是 WETH。
@@ -94,9 +100,10 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   5. leader 現在還持有這個幣（已經賣了就不跟）
   6. 單筆上限、每日上限、授權額度、最多持倉數。授權額度和 owner 的 WETH 餘額先檢查，不足就 return，不要等 transferFrom revert
 - 止盈止損：
-  - executor 開倉時發 PositionOpened（含止盈價、止損價），Reactive 訂閱這個事件，並動態訂閱那個池子的 Sync
-  - 觸發後有冷卻時間
-  - executor 抵達時用池子現價再確認一次（防同一筆交易裡砸盤再買回）
+  - 已就緒（leader 出場那一項）：PositionOpened 帶止盈價、止損價（UQ112x112，相對於我們的均價），executor 也存在
+    Position 裡；Reactive 已在追蹤池子的 Sync；出場回調 onExit 用 kind 區分 LeaderExit／TakeProfit／StopLoss
+  - 還要做：Reactive 收到 Sync 時比價觸發；觸發後有冷卻時間；executor 抵達時用池子現價再確認一次（防同一筆交易裡
+    砸盤再買回）；WingmanReactive 加 WETH 地址（建構子參數）才分得出儲備量哪邊是 WETH
 - 已知限制（寫進 README）：
   - 願意花超過門檻的錢替 leader 買的人仍能造假，而且錢拿得回來：先大買拉盤、再替 leader 買（成交價已被拉高，maxDriftBps 照過），
     等我們跟買後倒貨，替 leader 花的錢大多回到手上，還分走我們的跟買金額。跟買單筆超過拉盤前池子 WETH 深度約 0.5% 就有賺頭
@@ -110,6 +117,14 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
     之後真正的跟單都會被 MaxPositions 擋下
   - leader 直接收 WETH 的賣單也會通過 Reactive 的形狀篩選，到 executor 才判成 NotBuy，每次多付一筆回調費
     （要等 PairCreated 那一項才省得掉）
+  - leader 任何一筆轉出（再小也算）都會讓我們全部出場；leader 只賣一部分，我們也全賣
+  - Reactive 要收到 PositionOpened 才知道有這個倉位；那時它若欠費停擺，這個倉位就不會自動出場，只能手動平倉
+  - leader 的轉出如果比我們的 PositionOpened 先被 Reactive 處理，那筆轉出會因為「沒有倉位」被忽略，倉位留著。
+    例如 leader 在同一個區塊、我們跟買之前先賣掉一部分（餘額仍夠，跟買照樣成交）；網路若不照區塊順序處理事件也會發生
+    （官方文件沒查到順序保證）
+  - leader 自己砸出的價差超過 exitSlippageBps 時，出場會被擋（ExitSlippage）。回調不會重試，倉位要等 leader
+    下一次轉出、止盈止損或手動平倉
+  - 持倉期間池子的每筆交易（Sync）、leader 的每筆轉出（任何代幣）都觸發一次 react()，都要付 lREACT
 
 ## 交易方式
 - executor 不經過 router，直接對池子交易：
@@ -117,7 +132,10 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   - 賣出：把代幣轉進池子，WETH 直接給 owner
   - WETH 從頭到尾不會停在 executor
 - 成交量用池子儲備量和手續費自己算；手續費是參數（Uniswap V2 0.3%、PancakeSwap V2 0.25%）
-- 最少收到多少要用外部基準，不能只看當下儲備量：買進用 leader 成交價 ×（1 + maxDriftBps），止盈止損用觸發價
+- 最少收到多少要用外部基準，不能只看當下儲備量：買進用 leader 成交價 ×（1 + maxDriftBps）；出場（leader 出場、
+  止盈止損）用 Reactive 記的儲備量算出的量 ×（1 − exitSlippageBps），基準量是 0 或不到最少收到量就不賣、
+  回 ExitSlippage、倉位留著
+- owner 用 closePosition(token, minWethOut) 手動平倉，所得只轉回 owner：自動出場被擋時的退路（回調不會自己重試）
 - swap 的 data 參數傳空值
 
 ## Reactive Omni 寫法
@@ -152,11 +170,12 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 取得測試幣、水龍頭的步驟寫在 README
 - 測試幣（2026-12-04 領完當天額度）：follower 約 0.035 ETH + 2 lREACT、market 0.03 ETH、leader 0.01 ETH，
   池子流動性和示範金額都要配合（DemoConfig）。Coinbase 水龍頭每次 0.0001 ETH、24 小時最多 0.1 ETH
-- 測試網重複試跑時，每次都用新發的幣：同一個幣已有倉位會被 Holding 擋下，而這一版的倉位不會關閉；
-  持倉滿了（MaxPositions）就用 setLimits 調高上限
-- 重新部署時，舊的 WingmanReactive 只要還有 lREACT 就會繼續回調舊 executor：先用 withdraw 提光它的 lREACT（讓它停擺），
-  用 withdrawEth 領回舊 executor 的 ETH，再撤銷舊 executor 的 WETH 授權。舊 executor 裡的代幣拿不出來
-  （沒有提領代幣的功能；都是 demo 幣，不處理）
+- 測試網重複試跑時，每次都用新發的幣：還有倉位的幣會被 Holding 擋下；倉位在 leader 出場或 closePosition 後關閉，
+  沒關的仍占名額，持倉滿了（MaxPositions）就用 setLimits 調高上限
+- 重新部署時，舊的 WingmanReactive 只要還有 lREACT 就會繼續回調舊 executor：先撤銷舊 executor 的 WETH 授權
+  （不然 leader 的下一筆買單會讓舊 executor 動用 WETH），再用 withdrawEth 領回舊 executor 的 ETH、用 withdraw
+  提光舊 WingmanReactive 的 lREACT（讓它停擺）。新版 executor 的倉位可以先用 closePosition 賣掉；12/4 那一版
+  沒有這個函式，裡面的代幣拿不出來（都是 demo 幣，不處理）
 
 ## 安全規則
 - 私鑰存在 Foundry keystore，有三個帳號：follower、leader、market。你不讀、不印、不要求我貼出來。
@@ -190,17 +209,14 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 12/6 前：
 - [ ] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
       demo 的 leader 賣出和砸盤要用）
-- [ ] 止盈止損（動態訂閱 Sync、冷卻時間；PositionOpened 加止盈價、止損價，要重新部署）
-- [ ] README、架構圖、demo 影片（Fable）
+- [ ] 止盈止損（Sync 追蹤和欄位已在 leader 出場那一項做好；剩下比價觸發、冷卻時間、executor 抵達時的現價複查、
+      WingmanReactive 加 WETH 地址；要重新部署）
+- [ ] README、架構圖、demo 影片（Fable）。README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值
+      （比照 maxDriftBps）；影片主動講一句：跟著 leader 進出一趟約虧 5.4%，是淺池子的手續費和價差造成的；
+      止盈做完後，影片主打「價格上漲後自動止盈」
 
 待決定：
 - Reactive 訂閱工廠的 PairCreated、只認登記過的池子，擋掉假事件的回調費（第一版不做；demo 的 V2Factory 目前沒發 PairCreated，要補）
-- 出場賣單（leader 出場、止盈止損）的最低收到量：要防被夾，又要賣得掉（做 leader 出場時）。目前傾向：
-  - 基準：Reactive 最後看到的 Sync 價格，放進回調 payload。V2 的 swap 裡 Transfer 排在 Sync 之前，
-    所以處理 leader 的 Transfer 時，手上是賣出前的價格
-  - 容許滑價：使用者可設的 exitSlippageBps，預設要寬。基準不含 leader 自己砸出的價差，迷因幣池子又淺，太緊等於賣不掉
-  - 不用止損價當底線：leader 一賣可能直接跌穿止損價，兩條出場路徑同時失效，倉位卡住
-  - owner 手動平倉當最後退路（所得只轉回 owner）：自動出場失敗時，回調不會自己重試
-- 做止盈止損的動態訂閱時，加一個 owner 可呼叫的取消訂閱，當作正式的停止跟單方式
-  （目前只能提光 WingmanReactive 的 lREACT，讓它欠費停擺）
+- 加一個 owner 可呼叫的取消訂閱，當作正式的停止跟單方式（做止盈止損時決定；目前只能提光 WingmanReactive 的
+  lREACT，讓它欠費停擺）
 - 交件前：CLAUDE.md 要不要翻成英文

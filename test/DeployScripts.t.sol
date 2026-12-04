@@ -9,6 +9,7 @@ import { DeployExecutor } from "../script/03_DeployExecutor.s.sol";
 import { SetExecutor } from "../script/04_SetExecutor.s.sol";
 import { Launch } from "../script/05_Launch.s.sol";
 import { LeaderBuy } from "../script/06_LeaderBuy.s.sol";
+import { LeaderSell } from "../script/07_LeaderSell.s.sol";
 import { Config } from "../script/Config.sol";
 import { DemoConfig } from "../script/DemoConfig.sol";
 import { WingmanExecutor } from "../src/WingmanExecutor.sol";
@@ -35,6 +36,7 @@ contract DeployScriptsTest is Test {
         SetExecutor setExecutor = new SetExecutor();
         Launch launch = new Launch();
         LeaderBuy leaderBuy = new LeaderBuy();
+        LeaderSell leaderSell = new LeaderSell();
 
         vm.expectRevert(bytes(BASE_ONLY));
         deployMarket.run();
@@ -48,11 +50,14 @@ contract DeployScriptsTest is Test {
         launch.run();
         vm.expectRevert(bytes(BASE_ONLY));
         leaderBuy.run();
+        vm.expectRevert(bytes(BASE_ONLY));
+        leaderSell.run();
     }
 
-    /// 01 -> 03 -> 05 -> 06 on Base Sepolia, with a stand-in WingmanReactive address: the executor is wired to what the
-    /// earlier steps deployed, and 06 broadcasts only a buy whose copy the executor would make.
-    function test_baseSepoliaSteps_rehearseTheCopyBuy() public {
+    /// 01 -> 03 -> 05 -> 06 -> 07 on Base Sepolia, with a stand-in WingmanReactive address: the executor is wired to
+    /// what the earlier steps deployed, 06 broadcasts only a buy whose copy the executor would make, and 07 only a
+    /// sell whose exit the executor would make.
+    function test_baseSepoliaSteps_rehearseTheCopyBuyAndExit() public {
         vm.skip(block.chainid != Config.BASE_SEPOLIA_CHAIN_ID);
         vm.deal(DEFAULT_SENDER, 1 ether);
         address reactive = makeAddr("reactive");
@@ -93,6 +98,20 @@ contract DeployScriptsTest is Test {
         vm.setEnv("LEADER", vm.toString(makeAddr("someoneElse")));
         vm.expectRevert(bytes("rehearsal: this buy does not pay LEADER; run it with --account leader"));
         leaderBuy.run();
+
+        // Step 07 by an account other than the leader: WingmanReactive would never see that sell.
+        LeaderSell leaderSell = new LeaderSell();
+        vm.expectRevert(bytes("rehearsal: this sell is not from LEADER; run it with --account leader"));
+        leaderSell.run();
+
+        vm.setEnv("LEADER", vm.toString(DEFAULT_SENDER));
+        uint256 ownerWeth = IERC20(Config.BASE_SEPOLIA_WETH).balanceOf(DEFAULT_SENDER);
+        (IWingmanExecutor.Status exitStatus, uint256 exitGas) = leaderSell.run();
+        assertEq(uint256(exitStatus), uint256(IWingmanExecutor.Status.Exited));
+        (uint256 left,,) = executor.positionOf(token);
+        assertEq(left, 0, "the position is closed");
+        assertGt(IERC20(Config.BASE_SEPOLIA_WETH).balanceOf(DEFAULT_SENDER), ownerWeth, "the owner got the WETH");
+        emit log_named_uint("exit callback gas on the fork", exitGas);
     }
 
     /// 02 -> 04 on Lasna, with a stand-in executor address.

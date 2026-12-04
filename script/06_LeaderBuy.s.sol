@@ -6,6 +6,7 @@ import { Vm } from "forge-std/Vm.sol";
 import { console } from "forge-std/console.sol";
 import { Config } from "./Config.sol";
 import { DemoConfig } from "./DemoConfig.sol";
+import { Rehearsal } from "./Rehearsal.sol";
 import { V2Router } from "../src/demo/V2Router.sol";
 import { IUniswapV2Pair } from "../src/interfaces/IUniswapV2.sol";
 import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
@@ -37,9 +38,9 @@ contract LeaderBuy is Script {
         uint256 gasBefore = gasleft();
         executor.onLeaderSwap(reactive, swap);
         callbackGas = gasBefore - gasleft();
-        status = _handledStatus(vm.getRecordedLogs(), address(executor));
+        status = Rehearsal.handledStatus(vm.getRecordedLogs(), address(executor));
         if (status != IWingmanExecutor.Status.Bought) {
-            revert(string.concat("rehearsal: copy buy would be ", _statusName(status)));
+            revert(string.concat("rehearsal: copy buy would be ", Rehearsal.statusName(status)));
         }
 
         console.log("Rehearsal on the fork: Bought, callback gas %s", callbackGas);
@@ -73,37 +74,5 @@ contract LeaderBuy is Script {
             });
         }
         revert("rehearsal: this buy does not pay LEADER; run it with --account leader");
-    }
-
-    /// @dev The status in the executor's CallbackHandled; every callback that does not revert emits one.
-    function _handledStatus(Vm.Log[] memory logs, address executor) private pure returns (IWingmanExecutor.Status) {
-        for (uint256 i; i < logs.length; ++i) {
-            if (logs[i].emitter != executor || logs[i].topics[0] != IWingmanExecutor.CallbackHandled.selector) {
-                continue;
-            }
-            (, IWingmanExecutor.Status status) = abi.decode(logs[i].data, (uint256, IWingmanExecutor.Status));
-            return status;
-        }
-        revert("rehearsal: the executor reported no status");
-    }
-
-    /// @dev Names in the order of IWingmanExecutor.Status, which only grows at the end.
-    function _statusName(IWingmanExecutor.Status status) private pure returns (string memory) {
-        string[13] memory names = [
-            "Bought",
-            "Duplicate",
-            "NotFactoryPool",
-            "NotWethPool",
-            "NotLaunched",
-            "NotBuy",
-            "LeaderTooSmall",
-            "LeaderSold",
-            "Holding",
-            "MaxPositions",
-            "DailyCap",
-            "NoFunds",
-            "PriceDrift"
-        ];
-        return names[uint8(status)];
     }
 }

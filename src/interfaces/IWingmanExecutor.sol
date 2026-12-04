@@ -83,4 +83,9 @@ interface IWingmanExecutor {
     /// @notice Callback for a Swap that paid the leader. The callback proxy puts WingmanReactive's address in
     ///         `callbackSender`; the executor accepts calls only from the proxy and only with that sender.
     function onLeaderSwap(address callbackSender, LeaderSwap calldata swap) external;
+
+    /// @notice Callback asking to sell a whole position. As with onLeaderSwap, the callback proxy puts WingmanReactive's
+    ///         address in `callbackSender`, and the executor accepts calls only from the proxy and only with that
+    ///         sender.
+    function onExit(address callbackSender, Exit calldata exit) external;
 }

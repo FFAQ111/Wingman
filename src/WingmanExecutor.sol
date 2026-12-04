@@ -11,8 +11,10 @@ import { IWingmanExecutor } from "./interfaces/IWingmanExecutor.sol";
 /// @title WingmanExecutor
 /// @notice The follower's own contract on Base Sepolia. When WingmanReactive reports a Swap that paid the leader, it
 ///         checks the trade again on arrival and, if every check passes, copies the buy straight against the pool:
-///         WETH goes from the owner's wallet into the pool and the tokens come here. It never holds WETH, and it can
-///         only pay the owner or the callback proxy.
+///         WETH goes from the owner's wallet into the pool and the tokens come here. When WingmanReactive reports
+///         that the leader moved a held token out, it sells the whole position the same way: the tokens go into the
+///         pool and the pool pays the WETH straight to the owner. It never holds WETH, and it can only pay the owner
+///         or the callback proxy.
 contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     /// @notice The follower's limits, set by the owner.
     struct Limits {
@@ -72,6 +74,10 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     /// @notice takeProfitBps must be above zero (a take-profit at the average price fires at once) and at most
     ///         MAX_TAKE_PROFIT_BPS.
     error TakeProfitOutOfRange();
+    /// @notice closePosition found no position in that token.
+    error NothingToClose();
+    /// @notice closePosition: selling now would bring no WETH, or less than the owner's minimum.
+    error BelowMinWethOut();
 
     modifier onlyOwner() {
         _onlyOwner();
@@ -109,8 +115,33 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         emit CallbackHandled(swap.eventId, swap.txHash, swap.logIndex, _copyBuy(swap));
     }
 
+    /// @inheritdoc IWingmanExecutor
+    /// @dev Every kind sells the same way for now: WingmanReactive sends only LeaderExit. The take-profit and
+    ///      stop-loss re-check against the pool's price comes with their triggers.
+    function onExit(address callbackSender, Exit calldata exit)
+        external
+        onlyServiceProvider
+        onlyCallbackSender(callbackSender)
+    {
+        // Nothing can reenter between _exit's calls and this event: only the callback proxy may call this function,
+        // and a position exists only in a token and pool checked against the launchpad and the factory.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit CallbackHandled(exit.eventId, exit.txHash, exit.logIndex, _exit(exit));
+    }
+
     function setLimits(Limits calldata limits_) external onlyOwner {
         _setLimits(limits_);
+    }
+
+    /// @notice Sells the whole position in `token` at the pool's price: the way out when an automatic exit was
+    ///         refused, since a callback is never retried. The pool pays the WETH straight to the owner.
+    /// @param minWethOut The least WETH the owner accepts; below it, or if the sale brings nothing, this reverts.
+    function closePosition(address token, uint256 minWethOut) external onlyOwner {
+        uint256 tokens = positionOf[token].tokens;
+        require(tokens > 0, NothingToClose());
+        (address pool, bool wethIs0, uint256 wethOut) = _quoteSale(token, tokens);
+        require(wethOut > 0 && wethOut >= minWethOut, BelowMinWethOut());
+        _sell(token, pool, wethIs0, tokens, wethOut);
     }
 
     /// @notice Sends leftover fee ETH back to the owner, e.g. before redeploying. The owner is the only recipient.
@@ -230,5 +261,55 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         // forge-lint: disable-next-line(reentrancy-events)
         emit PositionOpened(token, pool, amount, out, reserveAfter0, reserveAfter1, takeProfitPrice, stopLossPrice);
         return Status.Bought;
+    }
+
+    /// @dev Runs the checks in the order of the design (docs/superpowers/specs/2026-12-04-leader-exit-design.md,
+    ///      "executor"); the first one that fails names the status. Nothing moves before every check has passed.
+    function _exit(Exit calldata exit) private returns (Status) {
+        if (handled[exit.eventId]) return Status.Duplicate;
+        handled[exit.eventId] = true; // before any external call, so a skipped exit is never retried
+
+        uint256 tokens = positionOf[exit.token].tokens;
+        if (tokens == 0) return Status.NoPosition;
+        (address pool, bool wethIs0, uint256 wethOut) = _quoteSale(exit.token, tokens);
+        // The least WETH the sale may bring comes from the reserves WingmanReactive recorded, not from the pool's
+        // current ones, so a dump just before this callback cannot make us sell cheap. No benchmark, no sale: a
+        // benchmark of zero would accept any price.
+        (uint256 wethBench, uint256 tokenBench) =
+            wethIs0 ? (exit.reserve0, exit.reserve1) : (exit.reserve1, exit.reserve0);
+        uint256 benchOut = _amountOut(tokens, tokenBench, wethBench);
+        if (benchOut == 0) return Status.ExitSlippage;
+        uint256 minOut = benchOut * (BPS - limits.exitSlippageBps) / BPS;
+        if (wethOut == 0 || wethOut < minOut) return Status.ExitSlippage;
+
+        _sell(exit.token, pool, wethIs0, tokens, wethOut);
+        return Status.Exited;
+    }
+
+    /// @dev The pool a position trades in, which side WETH is on, and the WETH that selling `tokens` brings at the
+    ///      pool's current reserves. A position's pool is the factory's pair, which the copy buy checked.
+    function _quoteSale(address token, uint256 tokens)
+        private
+        view
+        returns (address pool, bool wethIs0, uint256 wethOut)
+    {
+        pool = FACTORY.getPair(token, address(WETH));
+        wethIs0 = address(WETH) < token;
+        // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed
+        (uint256 reserve0, uint256 reserve1,) = IUniswapV2Pair(pool).getReserves();
+        (uint256 wethReserve, uint256 tokenReserve) = wethIs0 ? (reserve0, reserve1) : (reserve1, reserve0);
+        wethOut = _amountOut(tokens, tokenReserve, wethReserve);
+    }
+
+    /// @dev Sells a whole position into its pool, which pays the WETH straight to the owner. The position is gone
+    ///      before any transfer.
+    function _sell(address token, address pool, bool wethIs0, uint256 tokens, uint256 wethOut) private {
+        delete positionOf[token];
+        --openPositions;
+        emit PositionClosed(token, pool, tokens, wethOut);
+
+        require(IERC20(token).transfer(pool, tokens), TransferFailed());
+        (uint256 amount0Out, uint256 amount1Out) = wethIs0 ? (wethOut, uint256(0)) : (uint256(0), wethOut);
+        IUniswapV2Pair(pool).swap(amount0Out, amount1Out, OWNER, "");
     }
 }

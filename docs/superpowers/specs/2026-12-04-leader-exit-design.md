@@ -215,6 +215,8 @@ function closePosition(address token, uint256 minWethOut) external;  // onlyOwne
 - 規則（我的提議）：預設值要讓 4 倍的情境照樣出場，無條件進位到 1000 bps 的倍數 → 預計 2000。「預設要寬」：迷因幣池子淺，
   leader 自己砸出的價差不在基準裡；4 倍和跟買價差測試的反向情境用的倍數一樣
 - 測試反推：demo 情境記錄實際少拿多少 bps；4 倍情境在預設值下要是 Exited；限額略低於 demo 情境的值 → ExitSlippage
+- 實測（WingmanExecutor.t.sol 的兩個 demoNumbers 出場測試）：demo 情境 484 bps、4 倍情境 1699 bps → 預設值 2000 不變；
+  demo 的出場回調用掉 133,527 gas
 - 順帶一提：兩個情境我們這一趟都虧約 5.4%（淺池子來回的手續費和價差），demo 影片裡看得到
 
 ## 測試

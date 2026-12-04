@@ -24,6 +24,9 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     }
 
     uint256 private constant BPS = 10_000;
+    /// @dev Gas for each read of a pool's token0/token1. A real Uniswap V2 pair needs about 2,500 (one cold storage
+    ///      read). The cap keeps a fake pool from burning the callback's gas limit, oversized return data included.
+    uint256 private constant POOL_CALL_GAS = 20_000;
 
     address public immutable OWNER;
     IERC20 public immutable WETH;
@@ -89,6 +92,26 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         require(msg.sender == OWNER, NotOwner());
     }
 
+    /// @dev Reads token0 or token1 without trusting the pool: anyone can emit a Swap. The call gets a fixed gas
+    ///      budget and at most 32 bytes of its return data are copied, so a fake pool can burn neither the gas
+    ///      limit nor memory. Anything other than one clean address word (a revert, no data, a dirty word) reads
+    ///      as address(0), which no factory pairs, so the pool check fails instead of the callback reverting.
+    ///      A try/catch would not do: it cannot catch a failure to decode the return data.
+    function _poolToken(address pool, bytes4 selector) private view returns (address) {
+        bool ok;
+        uint256 size;
+        uint256 word;
+        assembly ("memory-safe") {
+            mstore(0, selector) // calldata is the 4-byte selector, built in scratch space
+            ok := staticcall(POOL_CALL_GAS, pool, 0, 4, 0, 32)
+            size := returndatasize()
+            word := mload(0)
+        }
+        if (!ok || size != 32 || word > type(uint160).max) return address(0);
+        // forge-lint: disable-next-line(unsafe-typecast) -- word fits in 160 bits, checked above
+        return address(uint160(word));
+    }
+
     function _setLimits(Limits memory limits_) private {
         limits = limits_;
         emit LimitsSet(limits_);
@@ -101,11 +124,13 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         handled[swap.eventId] = true; // before any external call, so a skipped event is never retried
 
         address pool = swap.pool;
-        address token0 = IUniswapV2Pair(pool).token0();
-        address token1 = IUniswapV2Pair(pool).token1();
+        address token0 = _poolToken(pool, IUniswapV2Pair.token0.selector);
+        address token1 = _poolToken(pool, IUniswapV2Pair.token1.selector);
         if (FACTORY.getPair(token0, token1) != pool) return Status.NotFactoryPool;
         bool wethIs0 = token0 == address(WETH);
+        if (!wethIs0 && token1 != address(WETH)) return Status.NotWethPool;
         address token = wethIs0 ? token1 : token0;
+        if (!LAUNCHPAD.isLaunched(token)) return Status.NotLaunched;
 
         uint256 wethIn = wethIs0 ? swap.amount0In : swap.amount1In;
         Limits memory limits_ = limits;

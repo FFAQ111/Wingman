@@ -9,11 +9,13 @@ import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { DemoConfig } from "../script/DemoConfig.sol";
 import { WingmanExecutor } from "../src/WingmanExecutor.sol";
 import { Launchpad } from "../src/demo/Launchpad.sol";
+import { MemeToken } from "../src/demo/MemeToken.sol";
 import { V2Factory } from "../src/demo/V2Factory.sol";
 import { V2Pair } from "../src/demo/V2Pair.sol";
 import { V2Router } from "../src/demo/V2Router.sol";
 import { IUniswapV2Factory, IUniswapV2Pair } from "../src/interfaces/IUniswapV2.sol";
 import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
+import { GasBurnerPool, MalformedPool, MockFactory, StoragePool } from "./mocks/FakePools.sol";
 import { MockCallbackProxy } from "./mocks/MockCallbackProxy.sol";
 import { WETH } from "./mocks/WETH.sol";
 
@@ -127,6 +129,64 @@ contract WingmanExecutorTest is Test {
         uint256 before = weth.balanceOf(follower);
         _assertStatus(_deliver(swap), IWingmanExecutor.Status.NotFactoryPool);
         assertEq(weth.balanceOf(follower), before, "no WETH leaves the owner");
+    }
+
+    function test_skips_poolThatBurnsGas() public {
+        IWingmanExecutor.LeaderSwap memory swap = _newSwap(address(new GasBurnerPool()), LEADER_BUY, 0, 0, 1);
+        vm.expectEmit(address(executor));
+        emit IWingmanExecutor.CallbackHandled(
+            swap.eventId, swap.txHash, swap.logIndex, IWingmanExecutor.Status.NotFactoryPool
+        );
+        vm.prank(address(proxy));
+        uint256 gasBefore = gasleft();
+        executor.onLeaderSwap{ gas: 1_000_000 }(reactive, swap);
+        assertLt(gasBefore - gasleft(), 150_000, "a fake pool cannot burn the callback's gas limit");
+    }
+
+    function test_skips_poolWithMalformedReturnData() public {
+        _assertStatus(
+            _deliver(_newSwap(address(new MalformedPool()), LEADER_BUY, 0, 0, 1)),
+            IWingmanExecutor.Status.NotFactoryPool
+        );
+    }
+
+    /// @dev Real Uniswap V2 pairs keep token0/token1 in storage; a cold read must fit the gas cap.
+    function test_poolReads_fitStorageBasedPool() public {
+        MemeToken unlaunched = new MemeToken("X", "X", 1e27);
+        StoragePool pool = new StoragePool(address(weth), address(unlaunched));
+        MockFactory mockFactory = new MockFactory();
+        mockFactory.setPair(address(weth), address(unlaunched), address(pool));
+        executor = _deployExecutor(IUniswapV2Factory(address(mockFactory)));
+        vm.cool(address(pool));
+        // Getting as far as the launchpad check proves both reads succeeded.
+        _assertStatus(_deliver(_newSwap(address(pool), LEADER_BUY, 0, 0, 1)), IWingmanExecutor.Status.NotLaunched);
+    }
+
+    function test_skips_poolWithoutWeth() public {
+        (address a,) = _launch(POOL_ETH);
+        (address b,) = _launch(POOL_ETH);
+        address pool = factory.createPair(a, b);
+        _assertStatus(_deliver(_newSwap(pool, LEADER_BUY, 0, 0, 1)), IWingmanExecutor.Status.NotWethPool);
+    }
+
+    function test_skips_tokenNotFromLaunchpad() public {
+        // Same MemeToken code with a real WETH pool, but issued by someone else.
+        MemeToken lookalike = new MemeToken("Meme", "MEME", 1e27);
+        address pool = factory.createPair(address(lookalike), address(weth));
+        lookalike.transfer(pool, 1e27);
+        vm.deal(address(this), POOL_ETH);
+        weth.deposit{ value: POOL_ETH }();
+        weth.transfer(pool, POOL_ETH);
+        IUniswapV2Pair(pool).sync();
+        _assertStatus(_deliver(_leaderBuys(address(lookalike), LEADER_BUY)), IWingmanExecutor.Status.NotLaunched);
+    }
+
+    function test_skippedEventStaysHandled() public {
+        (address a,) = _launch(POOL_ETH);
+        (address b,) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _newSwap(factory.createPair(a, b), LEADER_BUY, 0, 0, 1);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.NotWethPool);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.Duplicate);
     }
 
     // ---------------------------------------------------------------- owner

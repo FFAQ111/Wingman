@@ -118,6 +118,35 @@ contract WingmanReactiveTest is ReactiveTest {
         assertEq(_callbackRequests(), 0);
     }
 
+    // ---------------------------------------------------------------- what cannot be a leader buy
+
+    function test_swapsThatCannotBeBuys_areIgnored() public {
+        _swap(pool, 0, 0, 0, 0, leader); // nothing moved
+        _swap(pool, IN, IN, 0, OUT, leader); // both sides paid in
+        _swap(pool, IN, 0, OUT, OUT, leader); // both sides paid out
+        _swap(pool, IN, 0, IN, 0, leader); // in and out on the same side
+        _swap(pool, IN, 0, 0, 0, leader); // nothing paid out
+        _swap(pool, 0, IN, OUT, 0, leader); // the one real buy, which shows react() ran for the batch
+        _react(FeeMode.Subsidized);
+        assertEq(_callbackRequests(), 1, "only the real buy");
+        assertEq(executor.lastSwap().amount1In, IN, "and it is that buy");
+    }
+
+    /// test-lib silently drops callbacks to unregistered recipients such as address(0), so this counts requests.
+    function test_noExecutorYet_requestsNothing() public {
+        address otherLeader = makeAddr("other leader");
+        WingmanReactive fresh = _deployReactive(otherLeader);
+        _swap(pool, IN, 0, 0, OUT, otherLeader);
+        _react(FeeMode.Subsidized);
+        assertEq(_callbackRequests(), 0, "no request before the executor is set");
+
+        vm.prank(follower);
+        fresh.setExecutor(address(executor));
+        _swap(pool, IN, 0, 0, OUT, otherLeader);
+        _react(FeeMode.Subsidized);
+        assertEq(_callbackRequests(), 1, "the same swap is followed once it is set");
+    }
+
     // ---------------------------------------------------------------- react() called directly
 
     function test_react_onlyFromSystemContract() public {
@@ -126,6 +155,23 @@ contract WingmanReactiveTest is ReactiveTest {
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, stranger, Config.SYSTEM_CONTRACT));
         reactive.react(log);
+    }
+
+    /// Anyone can emit a log with Swap's topic0 and the leader as topic2, whatever the data; react() returns.
+    function test_react_ignoresOtherEventsAndMalformedSwaps() public {
+        IReactive.LogRecord memory sync = _record(address(pool), IN, 0, 0, OUT, leader);
+        sync.topic0 = uint256(IUniswapV2Pair.Sync.selector); // a buy's data under another event
+        IReactive.LogRecord memory noData = _record(address(pool), IN, 0, 0, OUT, leader);
+        noData.data = "";
+        IReactive.LogRecord memory threeWords = _record(address(pool), IN, 0, 0, OUT, leader);
+        threeWords.data = new bytes(96);
+
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.startPrank(Config.SYSTEM_CONTRACT);
+        reactive.react(sync);
+        reactive.react(noData);
+        reactive.react(threeWords);
+        vm.stopPrank();
     }
 
     /// On-chain LogRecords carry the origin txHash and logIndex, but test-lib always passes 0, so this test calls

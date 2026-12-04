@@ -56,11 +56,23 @@ contract WingmanReactive is AbstractReactive {
         );
     }
 
-    /// @notice Called by the system contract for each Swap that paid the leader: passes the trade to the executor's
-    ///         onLeaderSwap. Design: docs/superpowers/specs/2026-12-04-reactive-swap-design.md.
+    /// @notice Called by the system contract for each subscribed event. A Swap that paid the leader and can be a buy
+    ///         goes to the executor's onLeaderSwap; anything else returns without a callback, since a revert would be
+    ///         charged all the same. Design: docs/superpowers/specs/2026-12-04-reactive-swap-design.md.
     function react(LogRecord calldata log) external onlySystem {
+        if (log.topic0 != uint256(IUniswapV2Pair.Swap.selector)) return; // later subscriptions arrive here too
+        address executor_ = executor;
+        if (executor_ == address(0)) return;
+        // Anyone can emit a log with Swap's topic0 and the leader as topic2, with any data; decoding it could revert.
+        if (log.data.length != 4 * 32) return;
         (uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out) =
             abi.decode(log.data, (uint256, uint256, uint256, uint256));
+        // A buy pays one token in and takes the other out. Only the executor knows which side is WETH, so a sell by
+        // the leader has the same shape here and stops there.
+        bool buysToken1 = amount0In > 0 && amount1Out > 0 && amount1In == 0 && amount0Out == 0;
+        bool buysToken0 = amount1In > 0 && amount0Out > 0 && amount0In == 0 && amount1Out == 0;
+        if (!buysToken1 && !buysToken0) return;
+
         IWingmanExecutor.LeaderSwap memory swap = IWingmanExecutor.LeaderSwap({
             eventId: keccak256(abi.encode(log)),
             txHash: bytes32(log.txHash),
@@ -76,7 +88,7 @@ contract WingmanReactive is AbstractReactive {
         SYSTEM.requestCallbackV_1_0(
             ISystemContract.CallbackConfiguration_V_1_0({
                 chainId: TRADING_CHAIN_ID,
-                recipient: executor,
+                recipient: executor_,
                 gasLimit: CALLBACK_GAS_LIMIT,
                 // The network replaces address(0) with this contract's address, which the executor checks.
                 payload: abi.encodeCall(IWingmanExecutor.onLeaderSwap, (address(0), swap))

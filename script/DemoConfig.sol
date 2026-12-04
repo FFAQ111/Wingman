@@ -22,20 +22,31 @@ library DemoConfig {
     uint256 internal constant DAILY_CAP = 0.0002 ether;
     /// @dev Below every demo leader buy, so only smaller (or faked dust) buys are ignored.
     uint256 internal constant MIN_LEADER_WETH = 0.000015 ether;
-    /// @dev One position per trial run (each run launches a new token). Positions do not close until the exit step
-    ///      exists, so raise it with setLimits before a sixth run.
+    /// @dev One position per trial run (each run launches a new token). A position closes when the leader exits or the
+    ///      owner calls closePosition; one left open still counts, so raise this with setLimits if runs pile up.
     uint256 internal constant MAX_POSITIONS = 5;
     /// @dev From test_demoNumbers_copyBuyIsBoughtWithRoomToSpare: the demo copy buy pays about 449 bps more per token
     ///      than the leader, and 1000 leaves 500+ bps for one more small trade landing first. A leader buy of 10% of
     ///      the pool (about 1200 bps) is refused as PriceDrift.
     uint256 internal constant MAX_DRIFT_BPS = 1000;
+    /// @dev From test_demoNumbers_exitSlippageDefaultCoversFourTimesTheLeader: a leader who bought four demo buys and
+    ///      dumps them at once leaves our exit about 1700 bps below WingmanReactive's benchmark (the demo's single buy,
+    ///      about 480). Rounded up to the next 1000. Wide on purpose: the leader's own dump is not in the benchmark,
+    ///      and testnet pools are shallow.
+    uint256 internal constant EXIT_SLIPPAGE_BPS = 2000;
+    /// @dev Take profit at +50% and stop loss at -30% of our average price. Provisional: the take-profit and stop-loss
+    ///      step tunes them to its demo.
+    uint256 internal constant TAKE_PROFIT_BPS = 5000;
+    uint256 internal constant STOP_LOSS_BPS = 3000;
 
     // Fees: (gas used + extraGas) * max(tx.gasprice, basefee) * coefficient / 1000, charged even on failure
     // (CallbackProxy._callback and SystemContract.trigger in system-smart-contracts; dev.reactive.network/economy).
     // Inputs read on-chain 2026-12-04; derivation in docs/superpowers/specs/2026-12-04-deploy-trace-design.md.
 
-    /// @dev lREACT sent with WingmanReactive's deployment. A react() that requests a callback costs about
-    ///      (100,000 + 48,700) gas * 100 gwei = 0.0149 lREACT on Lasna, so this covers about 67 leader buys.
+    /// @dev lREACT sent with WingmanReactive's deployment. Each react() costs about (100,000 + gas used) * 100 gwei on
+    ///      Lasna, 0.0128 lREACT for the first run's copy buy. A whole round (leader buy, copy, leader sell, exit)
+    ///      makes WingmanReactive react about eight times (Swap, PositionOpened, a few Syncs, Transfer, PositionClosed),
+    ///      about 0.1 lREACT, so this covers about eight rounds.
     uint256 internal constant REACTIVE_FUNDING = 1 ether;
     /// @dev ETH sent to WingmanExecutor after its deployment. A copy-buy callback costs about
     ///      (80,000 + 242,000) gas * 0.006 gwei * 1.1 = 0.0000021 ETH on Base Sepolia, so this covers about 47.

@@ -28,7 +28,10 @@ contract DeployExecutor is Script {
             dailyCap: DemoConfig.DAILY_CAP,
             minLeaderWeth: DemoConfig.MIN_LEADER_WETH,
             maxDriftBps: DemoConfig.MAX_DRIFT_BPS,
-            maxPositions: DemoConfig.MAX_POSITIONS
+            maxPositions: DemoConfig.MAX_POSITIONS,
+            exitSlippageBps: DemoConfig.EXIT_SLIPPAGE_BPS,
+            takeProfitBps: DemoConfig.TAKE_PROFIT_BPS,
+            stopLossBps: DemoConfig.STOP_LOSS_BPS
         });
 
         vm.startBroadcast();

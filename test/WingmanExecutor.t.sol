@@ -57,18 +57,70 @@ contract WingmanExecutorTest is Test {
         uint256 followerWeth = weth.balanceOf(follower);
 
         vm.expectEmit(address(executor));
-        emit IWingmanExecutor.PositionOpened(token, pool, 0.005 ether, expectedOut);
-        vm.expectEmit(address(executor));
         emit IWingmanExecutor.CallbackHandled(swap.eventId, swap.txHash, swap.logIndex, IWingmanExecutor.Status.Bought);
+        vm.recordLogs();
         vm.prank(address(proxy));
         executor.onLeaderSwap(reactive, swap);
 
         assertEq(weth.balanceOf(follower), followerWeth - 0.005 ether, "WETH comes from the owner");
         assertEq(IERC20(token).balanceOf(address(executor)), expectedOut, "tokens go to the executor");
         assertEq(weth.balanceOf(address(executor)), 0, "WETH never stays in the executor");
-        assertEq(executor.positionOf(token), expectedOut);
         assertEq(executor.openPositions(), 1);
         assertEq(executor.spentToday(), 0.005 ether);
+
+        // Our average price 0.005 ether / expectedOut as UQ112x112, moved +50% and -30%, rounded once.
+        uint256 takeProfit = 0.005 ether * 2 ** 112 * 15_000 / (expectedOut * 10_000);
+        uint256 stopLoss = 0.005 ether * 2 ** 112 * 7000 / (expectedOut * 10_000);
+        Vm.Log memory opened =
+            _findLog(vm.getRecordedLogs(), address(executor), IWingmanExecutor.PositionOpened.selector);
+        assertEq(opened.topics[1], bytes32(uint256(uint160(token))));
+        assertEq(opened.topics[2], bytes32(uint256(uint160(pool))));
+        assertEq(
+            opened.data,
+            abi.encode(
+                0.005 ether,
+                expectedOut,
+                wethReserve + 0.005 ether, // reserve0: the WETH side after our buy
+                tokenReserve - expectedOut,
+                takeProfit,
+                stopLoss
+            )
+        );
+        (uint256 tokens, uint256 takeProfitPrice, uint256 stopLossPrice) = executor.positionOf(token);
+        assertEq(tokens, expectedOut);
+        assertEq(takeProfitPrice, takeProfit);
+        assertEq(stopLossPrice, stopLoss);
+    }
+
+    /// @dev PositionOpened reports the pool's own reserves after the buy, in the pool's order: WingmanReactive's first
+    ///      exit benchmark. WETH is token1 here, so reserve1 is the WETH side.
+    function test_buy_reportsReservesAfterTheBuy_withWethAsToken1() public {
+        _useWethAt(address(type(uint160).max));
+        (address token, address pool) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        vm.recordLogs();
+        vm.prank(address(proxy));
+        executor.onLeaderSwap(reactive, swap);
+        Vm.Log memory opened =
+            _findLog(vm.getRecordedLogs(), address(executor), IWingmanExecutor.PositionOpened.selector);
+        (,, uint112 reported0, uint112 reported1,,) =
+            abi.decode(opened.data, (uint256, uint256, uint112, uint112, uint256, uint256));
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pool).getReserves();
+        assertEq(reported0, reserve0, "token side");
+        assertEq(reported1, reserve1, "WETH side");
+    }
+
+    /// @dev The largest take profit and a 100% stop loss still price a position.
+    function test_buy_atTheLimitsExtremes_stillPricesThePosition() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.takeProfitBps = executor.MAX_TAKE_PROFIT_BPS();
+        limits.stopLossBps = 10_000;
+        _setLimits(limits);
+        (address token,) = _launch(POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        (, uint256 takeProfitPrice, uint256 stopLossPrice) = executor.positionOf(token);
+        assertGt(takeProfitPrice, 0);
+        assertEq(stopLossPrice, 0, "a 100% stop loss is a price of zero");
     }
 
     function test_buy_worksWithWethAsToken1() public {
@@ -332,7 +384,7 @@ contract WingmanExecutorTest is Test {
         vm.expectEmit(address(executor));
         emit WingmanExecutor.LimitsSet(limits);
         _setLimits(limits);
-        (,,,, uint256 maxPositions) = executor.limits();
+        (,,,, uint256 maxPositions,,,) = executor.limits();
         assertEq(maxPositions, 1);
     }
 
@@ -353,6 +405,41 @@ contract WingmanExecutorTest is Test {
         vm.prank(follower);
         vm.expectRevert(WingmanExecutor.ZeroMaxPerTrade.selector);
         executor.setLimits(limits);
+    }
+
+    function test_setLimits_rejectsExitSlippageAbove100Percent() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.exitSlippageBps = 10_001;
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.ExitSlippageTooHigh.selector);
+        executor.setLimits(limits);
+        limits.exitSlippageBps = 10_000; // sell at any price
+        _setLimits(limits);
+    }
+
+    function test_setLimits_rejectsStopLossAbove100Percent() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.stopLossBps = 10_001;
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.StopLossTooHigh.selector);
+        executor.setLimits(limits);
+        limits.stopLossBps = 10_000; // a stop-loss price of zero
+        _setLimits(limits);
+    }
+
+    function test_setLimits_rejectsTakeProfitOutOfRange() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        uint256 max = executor.MAX_TAKE_PROFIT_BPS(); // read first: a call inside the arguments would use up the prank
+        limits.takeProfitBps = 0;
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.TakeProfitOutOfRange.selector);
+        executor.setLimits(limits);
+        limits.takeProfitBps = max + 1;
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.TakeProfitOutOfRange.selector);
+        executor.setLimits(limits);
+        limits.takeProfitBps = max;
+        _setLimits(limits);
     }
 
     // ---------------------------------------------------------------- fees
@@ -426,7 +513,10 @@ contract WingmanExecutorTest is Test {
             dailyCap: 0.05 ether,
             minLeaderWeth: 0.001 ether,
             maxDriftBps: 2000,
-            maxPositions: 3
+            maxPositions: 3,
+            exitSlippageBps: 2000,
+            takeProfitBps: 5000,
+            stopLossBps: 3000
         });
     }
 
@@ -436,8 +526,16 @@ contract WingmanExecutorTest is Test {
             dailyCap: DemoConfig.DAILY_CAP,
             minLeaderWeth: DemoConfig.MIN_LEADER_WETH,
             maxDriftBps: DemoConfig.MAX_DRIFT_BPS,
-            maxPositions: DemoConfig.MAX_POSITIONS
+            maxPositions: DemoConfig.MAX_POSITIONS,
+            exitSlippageBps: DemoConfig.EXIT_SLIPPAGE_BPS,
+            takeProfitBps: DemoConfig.TAKE_PROFIT_BPS,
+            stopLossBps: DemoConfig.STOP_LOSS_BPS
         });
+    }
+
+    /// @dev Tokens held for `token`'s position; zero means none.
+    function _held(address token) internal view returns (uint256 tokens) {
+        (tokens,,) = executor.positionOf(token);
     }
 
     function _setLimits(WingmanExecutor.Limits memory limits) internal {
@@ -491,18 +589,23 @@ contract WingmanExecutorTest is Test {
         vm.recordLogs();
         vm.prank(address(proxy));
         executor.onLeaderSwap(reactive, swap);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        for (uint256 i = logs.length; i > 0; --i) {
-            Vm.Log memory log = logs[i - 1];
-            if (
-                log.emitter == address(executor) && log.topics.length > 0
-                    && log.topics[0] == IWingmanExecutor.CallbackHandled.selector
-            ) {
-                (, IWingmanExecutor.Status status) = abi.decode(log.data, (uint256, IWingmanExecutor.Status));
-                return status;
+        return _handledStatus(vm.getRecordedLogs());
+    }
+
+    /// @dev The status in the executor's CallbackHandled among `logs`.
+    function _handledStatus(Vm.Log[] memory logs) internal view returns (IWingmanExecutor.Status status) {
+        Vm.Log memory handled = _findLog(logs, address(executor), IWingmanExecutor.CallbackHandled.selector);
+        (, status) = abi.decode(handled.data, (uint256, IWingmanExecutor.Status));
+    }
+
+    /// @dev The first log in `logs` that `emitter` emitted with `topic0`; reverts if there is none.
+    function _findLog(Vm.Log[] memory logs, address emitter, bytes32 topic0) internal pure returns (Vm.Log memory) {
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == emitter && logs[i].topics.length > 0 && logs[i].topics[0] == topic0) {
+                return logs[i];
             }
         }
-        revert("no CallbackHandled");
+        revert("log not found");
     }
 
     function _assertStatus(IWingmanExecutor.Status actual, IWingmanExecutor.Status expected) internal pure {

@@ -68,7 +68,10 @@ contract EndToEndTest is ReactiveTest {
                 dailyCap: DemoConfig.DAILY_CAP,
                 minLeaderWeth: DemoConfig.MIN_LEADER_WETH,
                 maxDriftBps: DemoConfig.MAX_DRIFT_BPS,
-                maxPositions: DemoConfig.MAX_POSITIONS
+                maxPositions: DemoConfig.MAX_POSITIONS,
+                exitSlippageBps: DemoConfig.EXIT_SLIPPAGE_BPS,
+                takeProfitBps: DemoConfig.TAKE_PROFIT_BPS,
+                stopLossBps: DemoConfig.STOP_LOSS_BPS
             })
         );
         _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(executor));
@@ -99,7 +102,8 @@ contract EndToEndTest is ReactiveTest {
         assertEq(followerWeth - weth.balanceOf(follower), DemoConfig.MAX_PER_TRADE, "min(leader's WETH, maxPerTrade)");
         uint256 bought = IERC20(token).balanceOf(address(executor));
         assertGt(bought, 0, "the tokens go to the executor");
-        assertEq(executor.positionOf(token), bought);
+        (uint256 held,,) = executor.positionOf(token);
+        assertEq(held, bought);
         assertEq(weth.balanceOf(address(executor)), 0, "no WETH stays in the executor");
     }
 
@@ -136,7 +140,7 @@ contract EndToEndTest is ReactiveTest {
         (, Vm.Log memory leaderSwap) = _findEmitted(pool, IUniswapV2Pair.Swap.selector);
         assertEq(leaderSwap.topics[2], bytes32(uint256(uint160(leader))), "the leader's Swap, not our copy");
         uint256 followerWeth = weth.balanceOf(follower);
-        uint256 held = executor.positionOf(token);
+        (uint256 held,,) = executor.positionOf(token);
 
         _env.pendingLogs.push(leaderSwap); // delivered again
         CallbackResult[] memory r = _react(FeeMode.Subsidized);
@@ -147,7 +151,8 @@ contract EndToEndTest is ReactiveTest {
         assertEq(second[0].eventId, first[0].eventId, "same LogRecord, same eventId");
         _assertStatus(second[0].status, IWingmanExecutor.Status.Duplicate);
         assertEq(weth.balanceOf(follower), followerWeth, "no second buy");
-        assertEq(executor.positionOf(token), held);
+        (uint256 heldAfter,,) = executor.positionOf(token);
+        assertEq(heldAfter, held);
     }
 
     // ---------------------------------------------------------------- helpers

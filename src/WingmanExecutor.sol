@@ -21,9 +21,24 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         uint256 minLeaderWeth; // leader buys below this are ignored
         uint256 maxDriftBps; // our average price may be at most this much above the leader's
         uint256 maxPositions;
+        uint256 exitSlippageBps; // an exit may bring at most this much less WETH than at WingmanReactive's reserves
+        uint256 takeProfitBps; // take-profit price: this much above the position's average price
+        uint256 stopLossBps; // stop-loss price: this much below the position's average price
     }
 
+    /// @notice An open position. Its prices are set when it opens, as in PositionOpened.
+    struct Position {
+        uint256 tokens; // held; zero means no position
+        uint256 takeProfitPrice;
+        uint256 stopLossPrice;
+    }
+
+    /// @notice Highest takeProfitBps: a take-profit price of 101 times the average price. Within it, pricing a
+    ///         position cannot overflow.
+    uint256 public constant MAX_TAKE_PROFIT_BPS = 1_000_000;
     uint256 private constant BPS = 10_000;
+    /// @dev Prices are UQ112x112, Uniswap V2's price format: WETH per smallest token unit, times 2^112.
+    uint256 private constant Q112 = 2 ** 112;
     /// @dev Gas for each read of a pool's token0/token1. A real Uniswap V2 pair needs about 2,500 (one cold storage
     ///      read). The cap keeps a fake pool from burning the callback's gas limit, oversized return data included.
     uint256 private constant POOL_CALL_GAS = 20_000;
@@ -37,8 +52,7 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
 
     Limits public limits;
     mapping(bytes32 eventId => bool) public handled;
-    /// @notice Tokens held for each open position; zero means no position.
-    mapping(address token => uint256 amount) public positionOf;
+    mapping(address token => Position) public positionOf;
     uint256 public openPositions;
     /// @notice The UTC day (block.timestamp / 1 days) that spentToday counts.
     uint256 public spentDay;
@@ -51,6 +65,13 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     error MaxDriftTooHigh();
     /// @notice A zero maxPerTrade would size every copy buy at zero.
     error ZeroMaxPerTrade();
+    /// @notice exitSlippageBps above 10,000 is meaningless: 10,000 already sells at any price.
+    error ExitSlippageTooHigh();
+    /// @notice stopLossBps above 10,000 would put the stop-loss price below zero.
+    error StopLossTooHigh();
+    /// @notice takeProfitBps must be above zero (a take-profit at the average price fires at once) and at most
+    ///         MAX_TAKE_PROFIT_BPS.
+    error TakeProfitOutOfRange();
 
     modifier onlyOwner() {
         _onlyOwner();
@@ -130,8 +151,17 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     function _setLimits(Limits memory limits_) private {
         require(limits_.maxDriftBps <= BPS, MaxDriftTooHigh());
         require(limits_.maxPerTrade > 0, ZeroMaxPerTrade());
+        require(limits_.exitSlippageBps <= BPS, ExitSlippageTooHigh());
+        require(limits_.stopLossBps <= BPS, StopLossTooHigh());
+        require(limits_.takeProfitBps > 0 && limits_.takeProfitBps <= MAX_TAKE_PROFIT_BPS, TakeProfitOutOfRange());
         limits = limits_;
         emit LimitsSet(limits_);
+    }
+
+    /// @dev Uniswap V2's getAmountOut with this factory's fee: the most `reserveOut` that `amountIn` buys.
+    function _amountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut) private view returns (uint256) {
+        uint256 amountInWithFee = amountIn * (BPS - FEE_BPS);
+        return amountInWithFee * reserveOut / (reserveIn * BPS + amountInWithFee);
     }
 
     /// @dev Runs the checks in the order of the design (docs/superpowers/specs/2026-12-04-executor-buy-design.md);
@@ -158,7 +188,7 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         // At least what this buy gave the leader, so a dust transfer to a leader who sold does not count.
         if (IERC20(token).balanceOf(swap.leader) < tokenOut) return Status.LeaderSold;
 
-        if (positionOf[token] != 0) return Status.Holding;
+        if (positionOf[token].tokens != 0) return Status.Holding;
         if (openPositions >= limits_.maxPositions) return Status.MaxPositions;
         uint256 amount = wethIn < limits_.maxPerTrade ? wethIn : limits_.maxPerTrade;
         // The daily budget is per UTC day by design; a validator can only nudge a buy across midnight.
@@ -172,23 +202,33 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed
         (uint256 reserve0, uint256 reserve1,) = IUniswapV2Pair(pool).getReserves();
         (uint256 wethReserve, uint256 tokenReserve) = wethIs0 ? (reserve0, reserve1) : (reserve1, reserve0);
-        uint256 amountInWithFee = amount * (BPS - FEE_BPS);
-        uint256 out = amountInWithFee * tokenReserve / (wethReserve * BPS + amountInWithFee);
+        uint256 out = _amountOut(amount, wethReserve, tokenReserve);
         // Pay at most maxDriftBps above the leader's average price. The benchmark comes from the leader's own fill,
         // not the pool's current reserves, so a pump after the leader's buy cannot make us overpay. A pump before
         // the leader's buy raises the benchmark itself, which no check here can see (a known limitation).
         uint256 minOut = amount * tokenOut * BPS / (wethIn * (BPS + limits_.maxDriftBps));
         if (out == 0 || out < minOut) return Status.PriceDrift; // nothing to buy at an acceptable price
 
+        // The exit prices are our average price (amount / out, as UQ112x112) moved by the limits, set for good:
+        // changing the limits later moves no open position. One division each, at the end, so nothing is rounded twice.
+        uint256 takeProfitPrice = amount * Q112 * (BPS + limits_.takeProfitBps) / (out * BPS);
+        uint256 stopLossPrice = amount * Q112 * (BPS - limits_.stopLossBps) / (out * BPS);
         spentToday = spent + amount;
         spentDay = today;
-        positionOf[token] = out;
+        positionOf[token] = Position(out, takeProfitPrice, stopLossPrice);
         ++openPositions;
-        emit PositionOpened(token, pool, amount, out);
 
         require(WETH.transferFrom(OWNER, pool, amount), TransferFailed());
         (uint256 amount0Out, uint256 amount1Out) = wethIs0 ? (uint256(0), out) : (out, uint256(0));
         IUniswapV2Pair(pool).swap(amount0Out, amount1Out, address(this), "");
+        // Read back rather than worked out from the reserves before: a pool can hold more than its reserves, and
+        // swap() counts that surplus in. These are WingmanReactive's first exit benchmark.
+        // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed
+        (uint112 reserveAfter0, uint112 reserveAfter1,) = IUniswapV2Pair(pool).getReserves();
+        // Nothing can reenter between the calls above and this event: the pool and token were checked against the
+        // factory and the launchpad before any transfer.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit PositionOpened(token, pool, amount, out, reserveAfter0, reserveAfter1, takeProfitPrice, stopLossPrice);
         return Status.Bought;
     }
 }

@@ -81,7 +81,8 @@ contract DeployScriptsTest is Test {
         (IWingmanExecutor.Status status, uint256 callbackGas) = leaderBuy.run();
 
         assertEq(uint256(status), uint256(IWingmanExecutor.Status.Bought));
-        assertGt(executor.positionOf(token), 0);
+        (uint256 held,,) = executor.positionOf(token);
+        assertGt(held, 0);
         emit log_named_uint("callback gas on the fork", callbackGas);
 
         // The same token again: the executor already holds it, so the copy would be skipped.

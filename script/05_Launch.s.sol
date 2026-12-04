@@ -8,8 +8,8 @@ import { DemoConfig } from "./DemoConfig.sol";
 import { Launchpad } from "../src/demo/Launchpad.sol";
 
 /// @title Launch — step 05, market account, Base Sepolia
-/// @notice Launches a new demo token with a POOL_ETH pool. Every trial run needs a new token: the executor holds at
-///         most one position per token, and positions do not close in this version.
+/// @notice Launches a new demo token with a POOL_ETH pool. Every trial run uses a new token: the executor skips a
+///         token it still holds (Holding), and a position stays open until the leader exits or the owner closes it.
 contract Launch is Script {
     function run() external returns (address token, address pool) {
         require(block.chainid == Config.BASE_SEPOLIA_CHAIN_ID, "run with --rpc-url base_sepolia");

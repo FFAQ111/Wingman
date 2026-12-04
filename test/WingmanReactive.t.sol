@@ -120,12 +120,19 @@ contract WingmanReactiveTest is ReactiveTest {
 
     // ---------------------------------------------------------------- what cannot be a leader buy
 
+    /// Each pair breaks one condition of a buy, once with token0 paid in and once with token1, so dropping any single
+    /// condition from either direction lets one of them through.
     function test_swapsThatCannotBeBuys_areIgnored() public {
         _swap(pool, 0, 0, 0, 0, leader); // nothing moved
-        _swap(pool, IN, IN, 0, OUT, leader); // both sides paid in
-        _swap(pool, IN, 0, OUT, OUT, leader); // both sides paid out
         _swap(pool, IN, 0, IN, 0, leader); // in and out on the same side
+        _swap(pool, 0, 0, 0, OUT, leader); // nothing paid in
+        _swap(pool, 0, 0, OUT, 0, leader);
         _swap(pool, IN, 0, 0, 0, leader); // nothing paid out
+        _swap(pool, 0, IN, 0, 0, leader);
+        _swap(pool, IN, IN, 0, OUT, leader); // both sides paid in
+        _swap(pool, IN, IN, OUT, 0, leader);
+        _swap(pool, IN, 0, OUT, OUT, leader); // both sides paid out
+        _swap(pool, 0, IN, OUT, OUT, leader);
         _swap(pool, 0, IN, OUT, 0, leader); // the one real buy, which shows react() ran for the batch
         _react(FeeMode.Subsidized);
         assertEq(_callbackRequests(), 1, "only the real buy");

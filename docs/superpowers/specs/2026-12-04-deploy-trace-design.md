@@ -174,3 +174,44 @@ Callback     Base Sepolia  block 67290061  +12s  Bought
   （兩條鏈都一樣）
 - 官方 RPC 查到超過最新區塊的範圍會報錯，查詢範圍要夾在最新區塊以內
 - 06 預演用的 eventId、txHash 可以是任意值（預演的狀態不會上鏈）
+
+## 實測結果（2026-12-04 第一次上鏈）
+
+**來源事件 → Reactive → 回調**（`bash script/trace.sh 0xcc56e890…` 的輸出）：
+
+| 跳 | 鏈、區塊 | 時間 | 交易 |
+|---|---|---|---|
+| leader 買進 0.000025 ETH 的 WDEMO | Base Sepolia 67352114 | 13:51:31 UTC | [0xcc56e890cbc4aa64913a22f28761da23f288cc5c3edd74a82d3bd4ccdbfcad8e](https://sepolia.basescan.org/tx/0xcc56e890cbc4aa64913a22f28761da23f288cc5c3edd74a82d3bd4ccdbfcad8e) |
+| WingmanReactive 的 react()，發出 CallbackRequest | Lasna 9937895 | +0 秒 | [0x8aba2de54a05f914b9db439368b99ededbb2bf1771aad5be8abffd0b96658617](https://lasna.reactscan.net/tx/0x8aba2de54a05f914b9db439368b99ededbb2bf1771aad5be8abffd0b96658617) |
+| 回調：executor 跟買 0.00002 WETH，Bought | Base Sepolia 67352121 | +2 秒（7 塊） | [0x0936c196a1303c7047122d9f843af13be50cca0aec3f1d53beca5a21e979d409](https://sepolia.basescan.org/tx/0x0936c196a1303c7047122d9f843af13be50cca0aec3f1d53beca5a21e979d409) |
+
+回調交易由 operator 0xf9f61c1d… 送到 callback proxy，裡面依序是 PositionOpened、WETH 從 follower 轉進池子、代幣轉進
+executor、Sync、Swap、CallbackHandled。follower 的 WETH 從 0.0002 變 0.00018；executor 持有 18,618,372.4 顆 WDEMO，倉位數 1。
+
+**合約**（之後重新部署時以新的為準）：
+
+| 合約 | 鏈 | 地址 | 部署交易 |
+|---|---|---|---|
+| V2Factory | Base Sepolia | 0x9594e5562f49453a76977d9451E8D5948F467cC2 | 0x1a0e352b0512a7cfd45323feee543eb0863422853b9c6b92e5b5675fefb0eb8e |
+| Launchpad | Base Sepolia | 0x4C72f1593C25aE412cE832B92F5D83d78DC71Bc7 | 0xe122c4ece37eb42ef58e753a1cfeeb1bbe090b028c2743b4dec581a655ced75d |
+| V2Router | Base Sepolia | 0x2bF723735E65e899DD2e9E2A1F09F117F94E37fb | 0x356aab2b37bfe02aaeebbb2d7ed7cde79efd1019e061bb0da315182e2db7ecc3 |
+| WingmanReactive | Lasna | 0x2c260CB28A9cc3769098c6219397305Fd798d730 | 0xe42bbde67e9768d8ed80f33a33a858bae94e52236b590df938d82f1806280df3 |
+| WingmanExecutor | Base Sepolia | 0x636c4b0d5361AdCb259C1edA338fc32dDd685a7b | 0x26a2cc659ffd19f22c6d59fb9ade19c35417ae610900e38424124a0d645b5d72 |
+| setExecutor | Lasna | — | 0xbda6d7e5272ed949fe1bc0db478cbefd6651ba4dc2fe1522487916f452a85e64 |
+| WDEMO（05 發的幣）、池子 | Base Sepolia | 0x69320b6e35E38576303131cC266f0F9C6b3F481c、0xd2A7f5F972d3E70B3bBe67310C8E187b4Dd5Ae88 | 0x999f62e01949f68b3a948ce626a5ddbf792b8c00960e2a42aee20a08d3cdcf69 |
+
+**訂閱生效**：WingmanReactive 部署在 Lasna 9937857（13:32:42 UTC）；13:32:54 第一次查 `rnk_getFilters` 已經是 Active，
+所以最多 12 秒（監看程式每 5 秒查一次，實際可能更快）。
+
+**實收費用**（合約在那一塊前後的餘額差）：
+
+| | 實收 | 估算 | 換算 |
+|---|---|---|---|
+| 一次請求回調的 react() | 0.0128464 lREACT（100 gwei × 128,464 = 100,000 extraGas + 28,464） | 0.0149 | 1 lREACT ≈ 77 筆 leader 買單 |
+| 一次跟買回調 | 0.000001973103 ETH（0.006 gwei × 1.1 × 298,955 = 80,000 extraGas + 218,955） | 0.0000021 | 0.0001 ETH ≈ 50 次跟買 |
+
+兩個都比估算低：react() 實際只用了約 28,500 gas（估 48,700）；回調約 219,000（估 242,000）。
+06 的預演在真實狀態上量到 242,452 gas，在全新 fork 上量到 192,424（冷、熱 storage 的差別）。
+
+**上鏈時發現的問題**：trace 第一次找不到 Lasna 那一跳。Lasna RPC 這次回 `maxAllowedRange: 30000`（同一天稍早 50,000 塊可以查），
+trace 又把查詢失敗當成「還沒找到」。已改成每段 10,000 塊，查詢失敗時印出 RPC 的錯誤。

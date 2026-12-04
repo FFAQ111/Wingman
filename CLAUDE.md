@@ -55,6 +55,7 @@ forge test -vv
 forge test --match-test <名稱> -vvvv     # 單一測試，看完整呼叫過程
 forge test --gas-report
 bash script/trace.sh <交易雜湊>
+bash script/trace.sh --status          # 06 之前、每次改 .env 之後：訂閱、接線、手續費、WETH
 bash script/trace.sh --recent 10
 # 部署前模擬（不需要私鑰，你可以自己跑）：
 forge script script/<NN>_<步驟>.s.sol --rpc-url <base_sepolia 或 lasna> --sender <地址>
@@ -182,7 +183,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
       （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）。
       兼做「Reactive 訂閱 Swap」那一項（Native 執行）的整體檢查，那一項做完不另外審；
       一併看 .superpowers/sdd/2026-12-04-reactive-swap/progress.md 裡的 Ruling
-- [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」。審查提醒：
+- [x] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」。審查提醒：
       executor 的建構子不收 ETH，部署後要另送一筆 ETH 注資；沒注資時第一筆回調仍會成交，但留下欠費，之後全被 proxy 以 InDebt 擋下，
       直到 coverDebt。feeBps 用 DemoConfig.FEE_BPS：低於池子實際費率時每次買進都在池子的 K 檢查 revert，而且不發 CallbackHandled
 

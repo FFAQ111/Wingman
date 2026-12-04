@@ -5,6 +5,8 @@ out/
 # Broadcast logs from local chains and dry runs
 /broadcast/*/31337/
 /broadcast/**/dry-run/
+# Empty lock files forge leaves next to each run
+/broadcast/**/*.lock
 
 # Secrets and personal settings
 .env

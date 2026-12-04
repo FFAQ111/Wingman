@@ -55,7 +55,7 @@
       "Bash(git ls-remote *)",
       "Bash(git submodule status *)",
 
-      "Bash(python3 script/trace.py *)",
+      "Bash(bash script/trace.sh *)",
       "Bash(ls *)",
       "Bash(mkdir *)",
 

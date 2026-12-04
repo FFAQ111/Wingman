@@ -217,7 +217,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
       直到 coverDebt。feeBps 用 DemoConfig.FEE_BPS：低於池子實際費率時每次買進都在池子的 K 檢查 revert，而且不發 CallbackHandled
 
 12/6 前：
-- [ ] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
+- [x] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
       demo 的 leader 賣出和砸盤要用）
 - [ ] 止盈止損（Sync 追蹤和欄位已在 leader 出場那一項做好；剩下比價觸發、冷卻時間、executor 抵達時的現價複查、
       WingmanReactive 加 WETH 地址；要重新部署）。順便加兩個 owner 函式（leader 出場審查的第 3、4 項）：

@@ -269,6 +269,58 @@ Fable 跑測試時用自己的 `--out`、`--cache-path`，不和主視窗搶同�
   止盈止損（下一項）或手動平倉
 - 持倉期間池子的每筆交易（Sync）、leader 的每筆轉出（任何代幣）都觸發一次 react()，都要付 lREACT
 
+## 實測結果（2026-12-04 測試網檢查點）
+
+**跟買：leader 買進 → Reactive → 回調**
+
+| 跳 | 鏈、區塊 | 時間 | 交易 |
+|---|---|---|---|
+| leader 用 0.000025 ETH 買 WDEMO | Base Sepolia 67413090 | 17:14:46 UTC | [0xf04e053be1524b72a8863739ad8a91c5a84897687ba12b79f768115df0abd986](https://sepolia.basescan.org/tx/0xf04e053be1524b72a8863739ad8a91c5a84897687ba12b79f768115df0abd986) |
+| WingmanReactive 的 react()，請求 onLeaderSwap | Lasna 9949103 | 同一秒（兩條鏈的時間戳差 1 秒） | [0x8803322fc5434b0bd4cb84593466456cd9ff7c459d3a4920978f226a554cb1b2](https://lasna.reactscan.net/tx/0x8803322fc5434b0bd4cb84593466456cd9ff7c459d3a4920978f226a554cb1b2) |
+| 回調：跟買 0.00002 WETH，Bought | Base Sepolia 67413096 | +2 秒 | [0x2d0480d00b2146b24187320221e4e6b4902d2a44b7889581fd965b17d7991cbb](https://sepolia.basescan.org/tx/0x2d0480d00b2146b24187320221e4e6b4902d2a44b7889581fd965b17d7991cbb) |
+
+**出場：leader 賣出 → Reactive → 回調**
+
+| 跳 | 鏈、區塊 | 時間 | 交易 |
+|---|---|---|---|
+| leader 賣掉全部 WDEMO（前一筆是 approve：0xed5e35ac79b1c7fad2cd5a0e879bee033cdcf748d0bc1799c6cff977c2112b57） | Base Sepolia 67415055 | 17:21:19 UTC | [0x30bd1d73d228a94b239662c94e4354282da2ae3c62b1a76e40acf92130afbcf5](https://sepolia.basescan.org/tx/0x30bd1d73d228a94b239662c94e4354282da2ae3c62b1a76e40acf92130afbcf5) |
+| WingmanReactive 的 react()，請求 onExit | Lasna 9949465 | +0 秒 | [0x6519fade8ddef753aaff1f1c31908db867c44f60d7fe028bf40fd5932198da7a](https://lasna.reactscan.net/tx/0x6519fade8ddef753aaff1f1c31908db867c44f60d7fe028bf40fd5932198da7a) |
+| 回調：賣出整個倉位，Exited | Base Sepolia 67415061 | +2 秒 | [0x93fd59fb7644dc0a79c20ab11956c2e24dd89c77c32ab6ea8fb7c2ac25b64c68](https://sepolia.basescan.org/tx/0x93fd59fb7644dc0a79c20ab11956c2e24dd89c77c32ab6ea8fb7c2ac25b64c68) |
+
+出場後：executor 的倉位清空；WingmanReactive 的 `poolOf(WDEMO)`、`reservesOf(pool)` 歸零；`rnk_getFilters` 裡那個池子的
+Sync 訂閱已沒有 WingmanReactive 的 config（取消訂閱生效）。follower 的 WETH：0.00038 → 跟買後 0.00036 → 出場後
+0.000378919611250232，這一趟拿回 0.0000189196，虧 5.4%（和 spec 的估算一致）。
+
+**合約**
+
+| 合約 | 鏈 | 地址 | 部署交易 |
+|---|---|---|---|
+| V2Factory | Base Sepolia | 0x09d3791041D69C88Ad827A493181a1Dc90bc2954 | 0x0f6f03df47a74c5e04a5831e60eac8980c3148db29a340f228d27b72924c9bd5 |
+| Launchpad | Base Sepolia | 0x728deEddA83cb6929cdF96908e9cBc8DbdeF8740 | 0x1aed1036a6e8287598b452871f47ccc4e0b48e4bcafee67aca63dcfcc80c3d95 |
+| V2Router | Base Sepolia | 0xA422bB945F19E74d0dAE964F415d587ccF2a256F | 0x12b8790d82297e15ab622c59726455a140ceb0a440f7e825399954dab85d232c |
+| WingmanReactive | Lasna | 0x3B1D1Ee7beeBdAAD3f9A9d5c5Ae0f9d63a5bd7af | 0x9f62bd10e5143a1bb4700676d1875008cce532c35d347678a97354bc047e79c7 |
+| WingmanExecutor | Base Sepolia | 0xda39b9d094802Cf2B5Bd46784f9C564877e46c17 | 0x3b8f133117cfcb7d0eb8bf7eb8e87c939d9217df70fc7926b2dfd62f7177e715 |
+| setExecutor | Lasna | — | 0xd0c3fc09125acd8288d607af3373e7216f860b4a27efb513c1bef9498909ac35 |
+| WDEMO、池子 | Base Sepolia | 0xEe794E33Bf948d6053eF456FFd515d5469Df2a1d、0x2b5801806C607943e348Aad143D6ab8dC03a0F75 | 0x7113fa2447fcaaa9138155eb15cd2b4a50fb79d4bc87361e24adb7b9792691f9 |
+
+03 另外三筆：注資 0x260bd32091a019becae47941938ab41651887d9d0a026d284cefc19323df95d2、包 WETH
+0x0fef67ff884a5e2f01fff52f956bcd195058c19fce8655dd4679ffe4124d5860、授權 0x4c8434ed2ccf19c6bc385cdf3e1e0416ffc10cf9740860cca0bb796c5e56f52a。
+舊部署（12/4 第一次）已收尾：WETH 授權歸零、executor 的 ETH 和 WingmanReactive 的 lREACT 都領回。
+
+**實收費用**（合約在那一塊前後的餘額差）
+
+| | 實收 |
+|---|---|
+| 跟買回調（executor，區塊 67413096） | 0.0000023266848 ETH |
+| 出場回調（executor，區塊 67415061） | 0.0000012416976 ETH |
+| 請求跟買的 react()（Lasna 9949103） | 0.0128746 lREACT |
+| PositionOpened 的 react()（含訂閱 Sync） | 0.0161063 lREACT |
+| 請求出場那一塊（leader 的 Transfer 和賣出那筆 Sync，同一塊） | 0.0248233 lREACT |
+| 之後（PositionClosed 等） | 0.0126235 lREACT |
+| 一整輪合計 | 0.0664277 lREACT：1 lREACT 約夠 15 輪 |
+
+預演量到的回調 gas（鏈上真實狀態）：跟買 296,037、出場 131,182。
+
 ## 實作後的審查（Fable，2026-12-04）
 八個 commit 沒有會擋住測試網實跑的錯誤。四個設計上的漏洞，決定如下（細節寫進 CLAUDE.md 的已知限制）：
 1. 出場在容許滑價內會被夾（leader 的 Transfer 公開、回調要幾秒）→ 寫進已知限制；之後可改用 leader 賣出後那筆 Sync

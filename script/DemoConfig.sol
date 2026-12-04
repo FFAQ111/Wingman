@@ -45,8 +45,8 @@ library DemoConfig {
 
     /// @dev lREACT sent with WingmanReactive's deployment. Each react() costs about (100,000 + gas used) * 100 gwei on
     ///      Lasna, 0.0128 lREACT for the first run's copy buy. A whole round (leader buy, copy, leader sell, exit)
-    ///      makes WingmanReactive react about eight times (Swap, PositionOpened, a few Syncs, Transfer, PositionClosed),
-    ///      about 0.1 lREACT, so this covers about eight rounds.
+    ///      makes WingmanReactive react for the Swap, PositionOpened, the Syncs, the Transfer and PositionClosed:
+    ///      0.066 lREACT measured on the 2026-12-04 checkpoint, so this covers about 15 rounds.
     uint256 internal constant REACTIVE_FUNDING = 1 ether;
     /// @dev ETH sent to WingmanExecutor after its deployment. A copy-buy callback costs about
     ///      (80,000 + 242,000) gas * 0.006 gwei * 1.1 = 0.0000021 ETH on Base Sepolia, so this covers about 47.

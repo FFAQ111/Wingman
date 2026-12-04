@@ -175,7 +175,8 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         uint256 amountInWithFee = amount * (BPS - FEE_BPS);
         uint256 out = amountInWithFee * tokenReserve / (wethReserve * BPS + amountInWithFee);
         // Pay at most maxDriftBps above the leader's average price. The benchmark comes from the leader's own fill,
-        // not the pool's current reserves, so pumping the pool before this callback lands cannot make us overpay.
+        // not the pool's current reserves, so a pump after the leader's buy cannot make us overpay. A pump before
+        // the leader's buy raises the benchmark itself, which no check here can see (a known limitation).
         uint256 minOut = amount * tokenOut * BPS / (wethIn * (BPS + limits_.maxDriftBps));
         if (out == 0 || out < minOut) return Status.PriceDrift; // nothing to buy at an acceptable price
 

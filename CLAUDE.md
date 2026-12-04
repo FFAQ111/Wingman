@@ -16,7 +16,7 @@
 
 ## 產品
 跟單一個「聰明錢」錢包（leader）的迷因幣交易：
-- leader 買進 → 跟買和 leader 一樣多的 WETH，但不超過單筆上限（想讓我們花 X，造假者自己得先替 leader 花 X），自動掛止盈止損
+- leader 買進 → 跟買和 leader 一樣多的 WETH，但不超過單筆上限（想讓我們花 X，造假者得先替 leader 花 X，不過先拉盤再倒貨能拿回大部分，見已知限制），自動掛止盈止損
 - leader 把幣轉出 → 全部跟著出場
 - 價格碰到止盈／止損 → 賣出
 - 跟單資金平常留在使用者錢包，靠 WETH 授權額度控制上限；持倉放在使用者自己的 executor；賣出所得只轉回 owner
@@ -88,7 +88,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
      （池子地址就是發出 Swap 的合約，誰都能發假的；沒驗就轉 WETH 等於送給攻擊者）。再從池子讀出哪邊是 WETH。
      token0、token1 用限制 gas 的 staticcall 讀，失敗就回 NotFactoryPool，假合約燒不光整個 gasLimit
   2. 代幣是白名單發射平台發的（防貔貅盤）
-  3. leader 付的 WETH 超過門檻（想替 leader 買來造假，至少要白送這麼多）
+  3. leader 付的 WETH 超過門檻（造假至少要先替 leader 付這麼多；先拉盤再倒貨能拿回大部分，見已知限制）
   4. 我們的成交均價不比 leader 貴超過 maxDriftBps
   5. leader 現在還持有這個幣（已經賣了就不跟）
   6. 單筆上限、每日上限、授權額度、最多持倉數。授權額度和 owner 的 WETH 餘額先檢查，不足就 return，不要等 transferFrom revert
@@ -97,7 +97,10 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   - 觸發後有冷卻時間
   - executor 抵達時用池子現價再確認一次（防同一筆交易裡砸盤再買回）
 - 已知限制（寫進 README）：
-  - 願意花超過門檻的錢替 leader 買的人仍能造假
+  - 願意花超過門檻的錢替 leader 買的人仍能造假，而且錢拿得回來：先大買拉盤、再替 leader 買（成交價已被拉高，maxDriftBps 照過），
+    等我們跟買後倒貨，替 leader 花的錢大多回到手上，還分走我們的跟買金額。跟買單筆超過拉盤前池子 WETH 深度約 0.5% 就有賺頭
+    （要先投入數倍於池子的資金、扛到回調抵達）；demo 的單筆是池子的 2%。executor 看不到拉盤前的價格，按儲備量比例設上限也沒用
+    （拉盤灌大了儲備量），止盈止損的 Sync 是開倉後才訂閱，一樣看不到。損失上限：每個倉位 maxPerTrade、每天 dailyCap
   - 經由「先收幣再轉發」的路由買的單偵測不到
   - 多跳路由不跟
   - 任何合約都能發出收款人是 leader 的假 Swap，可以拿來燒回調費：executor 會擋下，讀假池子的 gas 也有上限，
@@ -151,7 +154,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 測試網重複試跑時，每次都用新發的幣：同一個幣已有倉位會被 Holding 擋下，而這一版的倉位不會關閉；
   持倉滿了（MaxPositions）就用 setLimits 調高上限
 - 重新部署時，舊的 WingmanReactive 只要還有 lREACT 就會繼續回調舊 executor：先用 withdraw 提光它的 lREACT（讓它停擺），
-  用 withdrawEth 領回舊 executor 的 ETH，再撤銷舊 executor 的 WETH 授權
+  用 withdrawEth 領回舊 executor 的 ETH，再撤銷舊 executor 的 WETH 授權。舊 executor 裡的代幣拿不出來
+  （沒有提領代幣的功能；都是 demo 幣，不處理）
 
 ## 安全規則
 - 私鑰存在 Foundry keystore，有三個帳號：follower、leader、market。你不讀、不印、不要求我貼出來。
@@ -174,11 +178,13 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [x] executor 買進
 - [x] Reactive 訂閱 Swap、請求回調
 - [x] EndToEnd 買進測試（含兩個 eventId 測試）
-- [ ] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
+- [x] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
       （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）。
       兼做「Reactive 訂閱 Swap」那一項（Native 執行）的整體檢查，那一項做完不另外審；
       一併看 .superpowers/sdd/2026-12-04-reactive-swap/progress.md 裡的 Ruling
-- [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」
+- [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」。審查提醒：
+      executor 的建構子不收 ETH，部署後要另送一筆 ETH 注資；沒注資時第一筆回調仍會成交，但留下欠費，之後全被 proxy 以 InDebt 擋下，
+      直到 coverDebt。feeBps 用 DemoConfig.FEE_BPS：低於池子實際費率時每次買進都在池子的 K 檢查 revert，而且不發 CallbackHandled
 
 12/6 前：
 - [ ] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；

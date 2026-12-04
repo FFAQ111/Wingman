@@ -344,6 +344,42 @@ contract WingmanExecutorTest is Test {
         assertEq(maxPositions, 1);
     }
 
+    // ---------------------------------------------------------------- fees
+
+    function test_withdrawEth_onlyOwner_onlyToOwner() public {
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = payable(address(executor)).call{ value: 1 ether }(""); // anyone can top up the fee balance
+        assertTrue(ok);
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(WingmanExecutor.NotOwner.selector);
+        executor.withdrawEth(1 ether);
+        uint256 before = follower.balance;
+        vm.prank(follower);
+        executor.withdrawEth(0.4 ether);
+        assertEq(follower.balance, before + 0.4 ether);
+        assertEq(address(executor).balance, 0.6 ether);
+    }
+
+    function test_coverDebt_paysOnlyTheCallbackProxy() public {
+        vm.deal(address(executor), 1 ether);
+        proxy.setDebt(0.1 ether);
+        vm.prank(makeAddr("anyone"));
+        executor.coverDebt();
+        assertEq(address(proxy).balance, 0.1 ether);
+        assertEq(address(executor).balance, 0.9 ether);
+    }
+
+    function test_pay_onlyByTheCallbackProxy() public {
+        vm.deal(address(executor), 1 ether);
+        address stranger = makeAddr("stranger");
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, stranger, address(proxy)));
+        executor.pay(0.1 ether);
+        vm.prank(address(proxy));
+        executor.pay(0.05 ether);
+        assertEq(address(proxy).balance, 0.05 ether);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// @dev Deploys the launchpad, router and executor around the current WETH and factory, then gives the follower

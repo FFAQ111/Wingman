@@ -30,17 +30,20 @@ src/
     IWingmanExecutor.sol   跨鏈介面：回調函式和事件只定義在這裡
     IUniswapV2.sol         V2 的 Swap / Sync 事件和池子、工廠函式
     IWETH.sol              WETH9 的 deposit（demo 用；測試網用預部署的 WETH）
+    ILaunchpad.sol         白名單發射平台的 isLaunched（防貔貅盤）
   demo/                    測試市場（0.8.29 自己寫的最小版）：MemeToken（迷因幣）、Launchpad（發射平台）、
                            V2Factory / V2Pair（工廠、池子）、給 leader 用原生 ETH 買的最小 V2Router
 script/
   Config.sol               固定常數，每個附官方來源
+  DemoConfig.sol           demo 的金額和限額（自己選的數字，測試和部署腳本共用，WingmanExecutor.t.sol 驗證）
   01_*.s.sol …             依部署順序編號
   trace.sh                 追蹤完整流程、量延遲（bash＋cast，靠 CallbackHandled 裡的來源 txHash 串起來）
 test/
   EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
+  WingmanExecutor.t.sol    executor 的單元測試（直接假扮 callback proxy）
   DemoMarket.t.sol         測試市場的單元測試
   UniswapV2Layout.t.sol    Swap / Sync 的 topic 寫死成主網值
-  mocks/                   測試用替身：WETH9、會回呼池子的重入代幣
+  mocks/                   測試用替身：WETH9、會回呼池子的重入代幣、假 callback proxy、假池子
 ```
 
 ## 常用指令
@@ -160,8 +163,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 
 12/4 前（第一版）：
 - [x] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
-- [ ] executor 買進
-- [ ] Reactive 訂閱 Swap、請求回調
+- [x] executor 買進
+- [ ] Reactive 訂閱 Swap、請求回調（回調 gasLimit 參考 test_demoNumbers 印出的 gas：測試裡約 22.5 萬，鏈上會再多一些）
 - [ ] EndToEnd 買進測試（含兩個 eventId 測試）
 - [ ] 部署前審查 executor 和 Reactive（Fable）
 - [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」

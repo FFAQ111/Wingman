@@ -88,6 +88,17 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         _setLimits(limits_);
     }
 
+    /// @notice Sends leftover fee ETH back to the owner, e.g. before redeploying. The owner is the only recipient.
+    function withdrawEth(uint256 amount) external onlyOwner {
+        _pay(payable(OWNER), amount);
+    }
+
+    /// @notice Pays what this contract owes the callback proxy. While it owes, the proxy refuses to deliver
+    ///         callbacks; once the contract holds enough ETH again, anyone may call this.
+    function coverDebt() external {
+        _coverDebt();
+    }
+
     function _onlyOwner() private view {
         require(msg.sender == OWNER, NotOwner());
     }

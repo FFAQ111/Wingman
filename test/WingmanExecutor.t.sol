@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.29;
 
-import { Test, Vm } from "forge-std/Test.sol";
+import { Test, Vm, console2 } from "forge-std/Test.sol";
 import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 import { AbstractCallback } from "@reactive/src/base/AbstractCallback.sol";
 import { AbstractPayer } from "@reactive/src/base/AbstractPayer.sol";
@@ -270,6 +270,64 @@ contract WingmanExecutorTest is Test {
         _assertStatus(_deliver(_leaderBuys(a, LEADER_BUY)), IWingmanExecutor.Status.NoFunds);
     }
 
+    // ---------------------------------------------------------------- price
+
+    function test_skips_whenPricePumpedPastDrift() public {
+        (address token,) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        hoax(market, 0.2 ether);
+        router.buy{ value: 0.2 ether }(token); // someone pumps the pool before the callback lands
+        uint256 before = weth.balanceOf(follower);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.PriceDrift);
+        assertEq(weth.balanceOf(follower), before);
+    }
+
+    function test_zeroSizedBuy_skipsWithoutReverting() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.maxPerTrade = 0;
+        _setLimits(limits);
+        (address token,) = _launch(POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.PriceDrift);
+    }
+
+    /// @dev The demo's real numbers: the leader's buy has already lifted the price when ours lands. This test is where
+    ///      DemoConfig.MAX_DRIFT_BPS comes from: it must clear the demo drift with 500 bps to spare, and a limit just
+    ///      under the demo drift must reject the same buy.
+    function test_demoNumbers_copyBuyIsBoughtWithRoomToSpare() public {
+        WingmanExecutor.Limits memory demo = _demoLimits();
+        _setLimits(demo);
+        (address token,) = _launch(DemoConfig.POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, DemoConfig.LEADER_BUY);
+        uint256 leaderTokens = IERC20(token).balanceOf(leader);
+        uint256 snapshot = vm.snapshotState();
+
+        vm.expectEmit(address(executor));
+        emit IWingmanExecutor.CallbackHandled(swap.eventId, swap.txHash, swap.logIndex, IWingmanExecutor.Status.Bought);
+        vm.prank(address(proxy));
+        uint256 gasBefore = gasleft();
+        executor.onLeaderSwap(reactive, swap);
+        console2.log("demo copy-buy callback gas:", gasBefore - gasleft());
+
+        uint256 ourTokens = IERC20(token).balanceOf(address(executor));
+        // How much more we paid per token than the leader, in bps.
+        uint256 driftBps =
+            DemoConfig.MAX_PER_TRADE * leaderTokens * 10_000 / (DemoConfig.LEADER_BUY * ourTokens) - 10_000;
+        console2.log("demo drift bps:", driftBps);
+        assertLe(driftBps + 500, DemoConfig.MAX_DRIFT_BPS, "room for one more small trade");
+
+        vm.revertToState(snapshot);
+        demo.maxDriftBps = driftBps - 100;
+        _setLimits(demo);
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.PriceDrift);
+    }
+
+    /// @dev The reverse case: a leader buy of 10% of the demo pool lifts the price too far to follow at the default.
+    function test_demoNumbers_biggerLeaderBuyIsPriceDrift() public {
+        _setLimits(_demoLimits());
+        (address token,) = _launch(DemoConfig.POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(token, 4 * DemoConfig.LEADER_BUY)), IWingmanExecutor.Status.PriceDrift);
+    }
+
     // ---------------------------------------------------------------- owner
 
     function test_setLimits_onlyOwner() public {
@@ -322,6 +380,16 @@ contract WingmanExecutorTest is Test {
             minLeaderWeth: 0.001 ether,
             maxDriftBps: 2000,
             maxPositions: 3
+        });
+    }
+
+    function _demoLimits() internal pure returns (WingmanExecutor.Limits memory) {
+        return WingmanExecutor.Limits({
+            maxPerTrade: DemoConfig.MAX_PER_TRADE,
+            dailyCap: DemoConfig.DAILY_CAP,
+            minLeaderWeth: DemoConfig.MIN_LEADER_WETH,
+            maxDriftBps: DemoConfig.MAX_DRIFT_BPS,
+            maxPositions: DemoConfig.MAX_POSITIONS
         });
     }
 

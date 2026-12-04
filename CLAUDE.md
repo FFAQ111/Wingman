@@ -173,7 +173,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [x] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
 - [x] executor 買進
 - [x] Reactive 訂閱 Swap、請求回調
-- [ ] EndToEnd 買進測試（含兩個 eventId 測試）
+- [x] EndToEnd 買進測試（含兩個 eventId 測試）
 - [ ] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
       （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）。
       兼做「Reactive 訂閱 Swap」那一項（Native 執行）的整體檢查，那一項做完不另外審；

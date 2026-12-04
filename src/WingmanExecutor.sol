@@ -132,8 +132,15 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         address token = wethIs0 ? token1 : token0;
         if (!LAUNCHPAD.isLaunched(token)) return Status.NotLaunched;
 
-        uint256 wethIn = wethIs0 ? swap.amount0In : swap.amount1In;
+        (uint256 wethIn, uint256 tokenIn, uint256 wethOut, uint256 tokenOut) = wethIs0
+            ? (swap.amount0In, swap.amount1In, swap.amount0Out, swap.amount1Out)
+            : (swap.amount1In, swap.amount0In, swap.amount1Out, swap.amount0Out);
+        if (wethIn == 0 || tokenOut == 0 || tokenIn != 0 || wethOut != 0) return Status.NotBuy;
         Limits memory limits_ = limits;
+        if (wethIn < limits_.minLeaderWeth) return Status.LeaderTooSmall;
+        // At least what this buy gave the leader, so a dust transfer to a leader who sold does not count.
+        if (IERC20(token).balanceOf(swap.leader) < tokenOut) return Status.LeaderSold;
+
         uint256 amount = wethIn < limits_.maxPerTrade ? wethIn : limits_.maxPerTrade;
 
         // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed

@@ -189,6 +189,32 @@ contract WingmanExecutorTest is Test {
         _assertStatus(_deliver(swap), IWingmanExecutor.Status.Duplicate);
     }
 
+    // ---------------------------------------------------------------- the leader's trade
+
+    function test_skips_swapThatIsNotAPureBuy() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _leaderBuys(token, LEADER_BUY); // the leader holds tokens, so only the trade's shape can fail
+        // The leader sells: tokens in, WETH out.
+        _assertStatus(_deliver(_swapFor(pool, token, 0, 1e24, 0.001 ether, 0)), IWingmanExecutor.Status.NotBuy);
+        // WETH and tokens both paid in.
+        _assertStatus(_deliver(_swapFor(pool, token, LEADER_BUY, 1e24, 0, 1e24)), IWingmanExecutor.Status.NotBuy);
+    }
+
+    function test_skips_leaderBuyBelowThreshold_butBuysAtIt() public {
+        (address a,) = _launch(POOL_ETH);
+        (address b,) = _launch(POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(a, 0.001 ether - 1)), IWingmanExecutor.Status.LeaderTooSmall);
+        _assertStatus(_deliver(_leaderBuys(b, 0.001 ether)), IWingmanExecutor.Status.Bought);
+    }
+
+    function test_skips_whenLeaderNoLongerHoldsTheBuy() public {
+        (address token,) = _launch(POOL_ETH);
+        IWingmanExecutor.LeaderSwap memory swap = _leaderBuys(token, LEADER_BUY);
+        vm.prank(leader);
+        IERC20(token).transfer(makeAddr("elsewhere"), 1); // moving out even one unit counts
+        _assertStatus(_deliver(swap), IWingmanExecutor.Status.LeaderSold);
+    }
+
     // ---------------------------------------------------------------- owner
 
     function test_setLimits_onlyOwner() public {

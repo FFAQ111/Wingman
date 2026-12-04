@@ -10,12 +10,13 @@
   - Integration：Reactive 合約要做實際的事
   - Usefulness
   - Craft：程式好讀、demo 能跑、文件能讓別人重現
-- 提交：公開 repo、合約地址、「來源事件 → Reactive → 回調」完整流程的交易雜湊、3 分鐘內的 demo 影片
+- 提交：公開 repo、合約地址、「來源事件 → Reactive → 回調」完整流程的交易雜湊、3 分鐘內的 demo 影片。
+  地址和交易雜湊以最終部署為準：止盈止損那一項會給 PositionOpened 加欄位，要重新部署
 - 原則：核心迴圈越簡單越好，不要堆流程，不加任何鏈下 bot 或伺服器
 
 ## 產品
 跟單一個「聰明錢」錢包（leader）的迷因幣交易：
-- leader 買進 → 在使用者設定的上限內跟買，自動掛止盈止損
+- leader 買進 → 跟買和 leader 一樣多的 WETH，但不超過單筆上限（想讓我們花 X，造假者自己得先替 leader 花 X），自動掛止盈止損
 - leader 把幣轉出 → 全部跟著出場
 - 價格碰到止盈／止損 → 賣出
 - 跟單資金平常留在使用者錢包，靠 WETH 授權額度控制上限；持倉放在使用者自己的 executor；賣出所得只轉回 owner
@@ -34,7 +35,7 @@ src/
 script/
   Config.sol               固定常數，每個附官方來源
   01_*.s.sol …             依部署順序編號
-  trace.py                 追蹤完整流程、量延遲
+  trace.sh                 追蹤完整流程、量延遲（bash＋cast，靠 CallbackHandled 裡的來源 txHash 串起來）
 test/
   EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
   DemoMarket.t.sol         測試市場的單元測試
@@ -48,8 +49,8 @@ forge build
 forge test -vv
 forge test --match-test <名稱> -vvvv     # 單一測試，看完整呼叫過程
 forge test --gas-report
-python3 script/trace.py <交易雜湊>
-python3 script/trace.py --recent 10
+bash script/trace.sh <交易雜湊>
+bash script/trace.sh --recent 10
 # 部署前模擬（不需要私鑰，你可以自己跑）：
 forge script script/<NN>_<步驟>.s.sol --rpc-url <base_sepolia 或 lasna> --sender <地址>
 # 真正部署（我自己跑）：上面那行加 --account <帳號> --broadcast
@@ -78,12 +79,14 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 買進：訂閱任何 V2 池子的 Swap 事件，條件是 topic2（收款人 to）= leader。原生 ETH 買也抓得到；空投、投毒、直接轉帳不會產生 Swap。
 - 賣出：訂閱任何代幣的 Transfer，條件是 topic1（付款人）= leader，只處理我們有倉位的幣（持倉狀態從 executor 的事件得知）。
 - executor 回調抵達時要檢查：
-  1. 池子是工廠登記的真池子，並從池子讀出哪邊是 WETH
+  1. 池子是工廠登記的真池子：factory.getPair(pool.token0(), pool.token1()) == pool，排在所有轉帳之前
+     （池子地址就是發出 Swap 的合約，誰都能發假的；沒驗就轉 WETH 等於送給攻擊者）。再從池子讀出哪邊是 WETH。
+     token0、token1 用限制 gas 的 staticcall 讀，失敗就回 NotFactoryPool，假合約燒不光整個 gasLimit
   2. 代幣是白名單發射平台發的（防貔貅盤）
   3. leader 付的 WETH 超過門檻（想替 leader 買來造假，至少要白送這麼多）
   4. 我們的成交均價不比 leader 貴超過 maxDriftBps
   5. leader 現在還持有這個幣（已經賣了就不跟）
-  6. 單筆上限、每日上限、授權額度、最多持倉數
+  6. 單筆上限、每日上限、授權額度、最多持倉數。授權額度和 owner 的 WETH 餘額先檢查，不足就 return，不要等 transferFrom revert
 - 止盈止損：
   - executor 開倉時發 PositionOpened（含止盈價、止損價），Reactive 訂閱這個事件，並動態訂閱那個池子的 Sync
   - 觸發後有冷卻時間
@@ -92,6 +95,10 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   - 願意花超過門檻的錢替 leader 買的人仍能造假
   - 經由「先收幣再轉發」的路由買的單偵測不到
   - 多跳路由不跟
+  - 任何合約都能發出收款人是 leader 的假 Swap，可以拿來燒回調費：executor 會擋下，讀假池子的 gas 也有上限，
+    但每個假事件仍要付一次回調費，累積起來足以耗盡預付費用、讓服務停擺
+  - 白名單發射平台誰都能發幣：有人可以發自己的幣、替 leader 買一點（剛好超過門檻），讓我們跟買、占滿持倉名額，
+    之後真正的跟單都會被 MaxPositions 擋下
 
 ## 交易方式
 - executor 不經過 router，直接對池子交易：
@@ -118,18 +125,22 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 條件不符就 return，不要 revert（revert 和失敗的回調照樣收費）
 - 回調合約授權的 Reactive 地址是 immutable。部署順序：Reactive → executor → setExecutor
 - 兩個合約都繼承 AbstractPayer，從自己的餘額付手續費：Reactive 合約付 lREACT，executor 付 ETH。部署時要注資，欠費會無聲停擺。
+  剩下的費用都要能提領回 owner（只轉回 owner），重新部署時才拿得回來：executor 的 ETH、Reactive 合約的 lREACT
 - LogRecord 沒有時間戳也沒有 from；Base Sepolia 0.2 秒一個區塊，計時一律用 block.timestamp
-- 每個事件用整筆 LogRecord 的雜湊 keccak256(abi.encode(log)) 當唯一編號，executor 只處理一次。
+- 每個事件用整筆 LogRecord 的雜湊 keccak256(abi.encode(log)) 當唯一編號，executor 只處理一次，在任何外部呼叫之前就標記。
   鏈上靠 txHash + logIndex 保證唯一；測試裡這兩個都是 0，靠事件內容區分，所以同一個區塊做兩次一模一樣的操作，中間要 vm.roll
 - 兩個測試鎖住這個行為：同一區塊兩筆不同的 leader 買單，eventId 不同；同一筆 LogRecord 重送，eventId 相同且 executor 只處理一次
-- 每個回調都發 CallbackHandled(eventId)，方便量延遲
+- 每個回調都發 CallbackHandled(eventId, 來源 txHash, logIndex, 狀態)：狀態標明成交或被哪一條檢查擋下；
+  回調交易直接指回來源交易，評審查得到、trace 用 bash＋cast 就能串起來、也方便量延遲。
+  Status 之後只往後加，不插隊、不改順序（trace 靠數字解讀）
 
 ## 地址與常數
 - 固定常數只寫在 script/Config.sol，每個附官方來源網址；部署前到 dev.reactive.network 再確認，不要憑記憶
 - 部署出來的地址存在 .env，腳本之間靠它傳遞（forge 會自動讀 .env，終端機指令要先 source）；最後抄進 README
 - .env 不放私鑰；RPC 網址如果含 API key，.env 一樣不能 commit
 - 取得測試幣、水龍頭的步驟寫在 README
-- 測試幣很少：每個錢包大約只有 0.05 ETH，池子流動性和示範金額都要配合
+- 測試幣很少（2026-12-04 領完）：follower 約 0.002 ETH + 2 lREACT、market 0.005 ETH、leader 0.002 ETH，
+  池子流動性和示範金額都要配合。Coinbase 水龍頭每次 0.0001 ETH、24 小時最多 0.1 ETH
 
 ## 安全規則
 - 私鑰存在 Foundry keystore，有三個帳號：follower、leader、market。你不讀、不印、不要求我貼出來。
@@ -158,11 +169,11 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 12/6 前：
 - [ ] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
       demo 的 leader 賣出和砸盤要用）
-- [ ] 止盈止損（動態訂閱 Sync、冷卻時間）
+- [ ] 止盈止損（動態訂閱 Sync、冷卻時間；PositionOpened 加止盈價、止損價，要重新部署）
 - [ ] README、架構圖、demo 影片（Fable）
 
 待決定：
-- CallbackHandled 要不要帶來源 txHash、logIndex（寫 executor 時；帶的話 trace 用 bash＋cast）
+- Reactive 訂閱工廠的 PairCreated、只認登記過的池子，擋掉假事件的回調費（第一版不做；demo 的 V2Factory 目前沒發 PairCreated，要補）
 - 出場賣單（leader 出場、止盈止損）的最低收到量：要防被夾，又要賣得掉（做 leader 出場時）。目前傾向：
   - 基準：Reactive 最後看到的 Sync 價格，放進回調 payload。V2 的 swap 裡 Transfer 排在 Sync 之前，
     所以處理 leader 的 Transfer 時，手上是賣出前的價格

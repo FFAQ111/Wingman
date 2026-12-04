@@ -28,14 +28,18 @@ src/
   interfaces/
     IWingmanExecutor.sol   跨鏈介面：回調函式和事件只定義在這裡
     IUniswapV2.sol         V2 的 Swap / Sync 事件和池子、工廠函式
-  demo/                    測試市場（0.8.29 自己寫的最小版）：迷因幣、發射平台、池子、工廠、
-                           給 leader 用原生 ETH 買的最小 router
+    IWETH.sol              WETH9 的 deposit（demo 用；測試網用預部署的 WETH）
+  demo/                    測試市場（0.8.29 自己寫的最小版）：MemeToken（迷因幣）、Launchpad（發射平台）、
+                           V2Factory / V2Pair（工廠、池子）、給 leader 用原生 ETH 買的最小 V2Router
 script/
   Config.sol               固定常數，每個附官方來源
   01_*.s.sol …             依部署順序編號
   trace.py                 追蹤完整流程、量延遲
 test/
   EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
+  DemoMarket.t.sol         測試市場的單元測試
+  UniswapV2Layout.t.sol    Swap / Sync 的 topic 寫死成主網值
+  mocks/WETH.sol           測試用的 WETH9 替身
 ```
 
 ## 常用指令
@@ -144,7 +148,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 標 Fable 的項目在另一個 Fable 視窗做：主視窗寫好要貼過去的指示；審查時 Fable 只讀、只列問題，改由主視窗做；兩個視窗不要同時改檔案或 commit。
 
 12/4 前（第一版）：
-- [ ] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
+- [x] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
 - [ ] executor 買進
 - [ ] Reactive 訂閱 Swap、請求回調
 - [ ] EndToEnd 買進測試（含兩個 eventId 測試）

@@ -5,6 +5,7 @@ import { Vm } from "forge-std/Vm.sol";
 import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { CallbackResult, FeeMode, ReactiveTest } from "reactive-test-lib/ReactiveTest.sol";
+import { OmniConstants } from "reactive-test-lib/OmniConstants.sol";
 import { Config } from "../script/Config.sol";
 import { DemoConfig } from "../script/DemoConfig.sol";
 import { WingmanExecutor } from "../src/WingmanExecutor.sol";
@@ -155,6 +156,96 @@ contract EndToEndTest is ReactiveTest {
         assertEq(heldAfter, held);
     }
 
+    // ---------------------------------------------------------------- exit
+
+    function test_leaderExit_isFollowedThroughTheLoop() public {
+        (address token, address pool) = _launch();
+        _leaderBuys(token);
+        _react(FeeMode.Subsidized); // the copy buy
+        _react(FeeMode.Subsidized); // PositionOpened: WingmanReactive tracks the pool and subscribes to its Sync
+        assertEq(reactive.poolOf(token), pool);
+        uint256 followerWeth = weth.balanceOf(follower);
+        _leaderSellsAll(token);
+
+        CallbackResult[] memory r = _react(FeeMode.Subsidized); // the leader's Transfer: onExit
+        assertEq(r.length, 1, "one callback");
+        assertTrue(r[0].success, "the executor accepted it");
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+        assertGt(weth.balanceOf(follower), followerWeth, "the sale pays the follower");
+        assertEq(IERC20(token).balanceOf(address(executor)), 0, "the whole position is sold");
+
+        _react(FeeMode.Subsidized); // PositionClosed
+        assertEq(reactive.poolOf(token), address(0), "no longer tracked");
+        (uint112 reserve0, uint112 reserve1) = reactive.reservesOf(pool);
+        assertEq(reserve0, 0);
+        assertEq(reserve1, 0);
+    }
+
+    /// The pool's trades after the copy reach WingmanReactive as Syncs, and the latest is the exit's benchmark.
+    function test_tradeAfterTheCopy_becomesTheExitBenchmark() public {
+        (address token, address pool) = _launch();
+        _leaderBuys(token);
+        _react(FeeMode.Subsidized); // the copy buy
+        _react(FeeMode.Subsidized); // PositionOpened
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        hoax(market, DemoConfig.LEADER_BUY);
+        router.buy{ value: DemoConfig.LEADER_BUY }(token, 0);
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pool).getReserves();
+        _switchToChain(Config.LASNA_CHAIN_ID);
+
+        _react(FeeMode.Subsidized); // the market's Sync
+        (uint112 recorded0, uint112 recorded1) = reactive.reservesOf(pool);
+        assertEq(recorded0, reserve0, "the market's trade is the benchmark now");
+        assertEq(recorded1, reserve1);
+
+        _leaderSellsAll(token);
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+    }
+
+    /// Once the owner closes the position by hand, WingmanReactive no longer follows the leader out of that token.
+    function test_manualClose_stopsFollowingTheExit() public {
+        (address token, address pool) = _launch();
+        _leaderBuys(token);
+        _react(FeeMode.Subsidized); // the copy buy
+        _react(FeeMode.Subsidized); // PositionOpened
+        assertEq(reactive.poolOf(token), pool);
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.prank(follower);
+        executor.closePosition(token, 0);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+
+        _react(FeeMode.Subsidized); // PositionClosed
+        assertEq(reactive.poolOf(token), address(0), "no longer tracked");
+        _leaderSellsAll(token);
+        _react(FeeMode.Subsidized);
+        assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "no exit asked");
+    }
+
+    /// Anyone can call the demo MemeToken's transferFrom(leader, anyone, 0) without an allowance (allowance -= 0 does
+    /// not underflow): it emits a Transfer from the leader that moves nothing, which must not sell the position.
+    function test_zeroTransferFromByAnyone_doesNotExit() public {
+        (address token, address pool) = _launch();
+        _leaderBuys(token);
+        _react(FeeMode.Subsidized); // the copy buy
+        _react(FeeMode.Subsidized); // PositionOpened
+        address poisoner = makeAddr("poisoner");
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.prank(poisoner);
+        assertTrue(IERC20(token).transferFrom(leader, poisoner, 0));
+        _switchToChain(Config.LASNA_CHAIN_ID);
+
+        _react(FeeMode.Subsidized);
+        assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "no exit asked");
+        (uint256 held,,) = executor.positionOf(token);
+        assertGt(held, 0, "the position stays");
+        assertEq(reactive.poolOf(token), pool);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// @dev The market launches a token with the demo pool depth. test-lib drops the events of contracts it does not
@@ -164,6 +255,7 @@ contract EndToEndTest is ReactiveTest {
         hoax(market, DemoConfig.POOL_ETH);
         (token, pool) = launchpad.launch{ value: DemoConfig.POOL_ETH }("Meme", "MEME");
         _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, pool);
+        _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, token); // its Transfers carry the leader's exits
         _switchToChain(Config.LASNA_CHAIN_ID);
     }
 
@@ -172,6 +264,16 @@ contract EndToEndTest is ReactiveTest {
         _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
         hoax(leader, DemoConfig.LEADER_BUY);
         router.buy{ value: DemoConfig.LEADER_BUY }(token, 0);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    /// @dev The leader sells every token it holds through the router: its Transfer into the pair is the exit signal.
+    function _leaderSellsAll(address token) internal {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.startPrank(leader);
+        IERC20(token).approve(address(router), type(uint256).max);
+        router.sell(token, 0);
+        vm.stopPrank();
         _switchToChain(Config.LASNA_CHAIN_ID);
     }
 

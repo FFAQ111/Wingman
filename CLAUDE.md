@@ -156,11 +156,17 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」
 
 12/6 前：
-- [ ] leader 轉出 → 全部出場
+- [ ] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
+      demo 的 leader 賣出和砸盤要用）
 - [ ] 止盈止損（動態訂閱 Sync、冷卻時間）
 - [ ] README、架構圖、demo 影片（Fable）
 
 待決定：
 - CallbackHandled 要不要帶來源 txHash、logIndex（寫 executor 時；帶的話 trace 用 bash＋cast）
-- 止損用觸發價當最少收到量，暴跌時可能賣不掉（做止盈止損時）
+- 出場賣單（leader 出場、止盈止損）的最低收到量：要防被夾，又要賣得掉（做 leader 出場時）。目前傾向：
+  - 基準：Reactive 最後看到的 Sync 價格，放進回調 payload。V2 的 swap 裡 Transfer 排在 Sync 之前，
+    所以處理 leader 的 Transfer 時，手上是賣出前的價格
+  - 容許滑價：使用者可設的 exitSlippageBps，預設要寬。基準不含 leader 自己砸出的價差，迷因幣池子又淺，太緊等於賣不掉
+  - 不用止損價當底線：leader 一賣可能直接跌穿止損價，兩條出場路徑同時失效，倉位卡住
+  - owner 手動平倉當最後退路（所得只轉回 owner）：自動出場失敗時，回調不會自己重試
 - 交件前：CLAUDE.md 要不要翻成英文

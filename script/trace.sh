@@ -3,6 +3,7 @@
 # reacted to it, and the executor's callback on Base Sepolia.
 #
 #   bash script/trace.sh <tx hash>  follow the leader's buy in that Base Sepolia transaction to its callback, timed
+#   bash script/trace.sh --recent N the last N trades WingmanReactive sent a callback for, with their latency
 #   bash script/trace.sh --status   check what would stall the loop silently: subscription, wiring, fees, WETH
 #
 # The origin transaction hash links the hops: WingmanReactive puts it in the callback payload, so it appears in the
@@ -270,6 +271,61 @@ trace_one() { # origin tx hash
   return 1
 }
 
+# The last N callback requests from WingmanReactive, newest first, each followed to its callback without waiting.
+# CallbackRequest's data is abi.encode(version, abi.encode(config)), and the payload inside the config starts with
+# onLeaderSwap's selector, address(0), eventId, txHash: the origin hash sits at hex characters 714-777 of the data
+# (after "0x"), which the first testnet run confirmed.
+recent() { # n
+  local n=$1 to from logs item origin lasna_tx lasna_block receipt origin_block origin_time reactive_s callback_s
+  local -a items=() batch=() fields=() latencies=()
+  [[ $n =~ ^[1-9][0-9]*$ ]] || die "--recent needs a positive number"
+  to=$(lasna block-number) || die "cannot reach $LASNA_RPC_URL"
+  while [ "${#items[@]}" -lt "$n" ] && [ "$to" -gt 0 ]; do
+    from=$((to > LASNA_LOG_RANGE ? to - LASNA_LOG_RANGE + 1 : 1))
+    logs=$(get_logs lasna --address "$SYSTEM" --from-block "$from" --to-block "$to" "$CALLBACK_REQUEST" \
+      "$(cast to-uint256 "$BASE_SEPOLIA_CHAIN_ID")" "$(cast to-uint256 "$REACTIVE")" "$(cast to-uint256 "$EXECUTOR")") || break
+    mapfile -t batch < <(jq -r 'reverse[] | "\(.transactionHash) \(.blockNumber) 0x\(.data[714:778])"' <<< "$logs")
+    items+=("${batch[@]}")
+    # Earlier windows cannot hold requests once this one starts before WingmanReactive existed.
+    [ "$(lasna codesize "$REACTIVE" --block "$from" 2> /dev/null || echo 0)" -gt 0 ] || break
+    to=$((from - 1))
+  done
+  [ "${#items[@]}" -gt 0 ] || {
+    echo "No callback requests from WingmanReactive $REACTIVE yet."
+    return 1
+  }
+
+  printf '%-68s %-10s %-10s %s\n' "Leader buy (Base Sepolia)" "Reactive" "Callback" "Status"
+  for item in "${items[@]:0:n}"; do
+    read -r lasna_tx lasna_block origin <<< "$item"
+    origin=$(lower "$origin")
+    receipt=$(base receipt "$origin" --async --json 2> /dev/null) || {
+      printf '%-68s %s\n' "$origin" "(no receipt on Base Sepolia)"
+      continue
+    }
+    origin_block=$(cast to-dec "$(jq -r .blockNumber <<< "$receipt")")
+    origin_time=$(block_time base "$origin_block")
+    reactive_s=$(($(block_time lasna "$(cast to-dec "$lasna_block")") - origin_time))
+    CALLBACK="" NEXT_BASE_BLOCK=$origin_block DEADLINE=$(($(date +%s) + 20))
+    find_callback "$origin"
+    if [ -n "$CALLBACK" ]; then
+      read -r -a fields <<< "$CALLBACK"
+      callback_s=$(($(block_time base "${fields[1]}") - origin_time))
+      latencies+=("$callback_s")
+      printf '%-68s %-10s %-10s %s\n' "$origin" "+${reactive_s}s" "+${callback_s}s" \
+        "${STATUS_NAMES[${fields[2]}]:-status ${fields[2]}}"
+    else
+      printf '%-68s %-10s %-10s %s\n' "$origin" "+${reactive_s}s" "-" "no callback found (Lasna: $lasna_tx)"
+    fi
+  done
+
+  if [ "${#latencies[@]}" -gt 0 ]; then
+    mapfile -t latencies < <(printf '%s\n' "${latencies[@]}" | sort -n)
+    printf '\nLeader buy -> callback over %s trades: min %ss, median %ss, max %ss\n' "${#latencies[@]}" \
+      "${latencies[0]}" "${latencies[$(((${#latencies[@]} - 1) / 2))]}" "${latencies[-1]}"
+  fi
+}
+
 for tool in cast jq; do command -v "$tool" > /dev/null || die "$tool is required"; done
 CALLBACK_REQUEST=$(cast sig-event "CallbackRequest(uint256,address,address,uint8,bytes)")
 CALLBACK_HANDLED=$(cast sig-event "CallbackHandled(bytes32,bytes32,uint256,uint8)")
@@ -282,6 +338,10 @@ case "${1:-}" in
   0x*)
     load_env
     trace_one "$1"
+    ;;
+  --recent)
+    load_env
+    recent "${2:-}"
     ;;
   *) usage ;;
 esac

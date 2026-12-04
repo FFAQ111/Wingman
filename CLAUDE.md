@@ -166,7 +166,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 12/4 前（第一版）：
 - [x] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
 - [x] executor 買進
-- [ ] Reactive 訂閱 Swap、請求回調（回調 gasLimit 參考 test_demoNumbers 印出的 gas：測試裡約 22.5 萬，鏈上會再多一些）
+- [ ] Reactive 訂閱 Swap、請求回調（設計已確認：docs/superpowers/specs/2026-12-04-reactive-swap-design.md，下一步寫計畫）
 - [ ] EndToEnd 買進測試（含兩個 eventId 測試）
 - [ ] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
       （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）

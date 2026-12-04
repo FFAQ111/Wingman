@@ -3,8 +3,9 @@ pragma solidity 0.8.29;
 
 import { IWingmanExecutor } from "../../src/interfaces/IWingmanExecutor.sol";
 
-/// @notice Stands in for WingmanExecutor on Base Sepolia and records what each callback delivered. It checks no
-///         caller: the real executor's two guards are tested in WingmanExecutor.t.sol.
+/// @notice Stands in for WingmanExecutor on Base Sepolia: records what each callback delivered, and emits the position
+///         events WingmanReactive follows on demand. It checks no caller: the real executor's two guards are tested
+///         in WingmanExecutor.t.sol.
 contract RecordingExecutor is IWingmanExecutor {
     uint256 public calls;
     uint256 public exitCalls;
@@ -22,6 +23,15 @@ contract RecordingExecutor is IWingmanExecutor {
         ++exitCalls;
         lastSender = callbackSender;
         lastExitCall = exit;
+    }
+
+    /// @dev The other fields are zero: WingmanReactive reads only the token, the pool and the reserves.
+    function emitPositionOpened(address token, address pool, uint112 reserve0, uint112 reserve1) external {
+        emit PositionOpened(token, pool, 0, 0, reserve0, reserve1, 0, 0);
+    }
+
+    function emitPositionClosed(address token, address pool) external {
+        emit PositionClosed(token, pool, 0, 0);
     }
 
     function lastSwap() external view returns (LeaderSwap memory) {

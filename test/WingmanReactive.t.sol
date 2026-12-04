@@ -2,6 +2,7 @@
 pragma solidity 0.8.29;
 
 import { console2 } from "forge-std/Test.sol";
+import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 import { AbstractPayer } from "@reactive/src/base/AbstractPayer.sol";
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { IReactive } from "@reactive/src/interfaces/IReactive.sol";
@@ -15,6 +16,7 @@ import { IUniswapV2Pair } from "../src/interfaces/IUniswapV2.sol";
 import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
 import { RecordingExecutor } from "./mocks/RecordingExecutor.sol";
 import { SwapEmitter } from "./mocks/SwapEmitter.sol";
+import { TransferEmitter } from "./mocks/TransferEmitter.sol";
 
 /// @notice WingmanReactive on reactive-test-lib (omni branch), which runs the real Omni system contract and callback
 ///         proxy: Swaps emitted on Base Sepolia reach react() on Lasna, and the callbacks it requests reach a recording
@@ -31,6 +33,8 @@ contract WingmanReactiveTest is ReactiveTest {
     SwapEmitter internal pool;
     SwapEmitter internal otherPool;
     RecordingExecutor internal executor;
+    TransferEmitter internal token;
+    TransferEmitter internal otherToken;
     WingmanReactive internal reactive;
 
     function setUp() public {
@@ -41,9 +45,13 @@ contract WingmanReactiveTest is ReactiveTest {
         pool = new SwapEmitter();
         otherPool = new SwapEmitter();
         executor = new RecordingExecutor();
+        token = new TransferEmitter();
+        otherToken = new TransferEmitter();
         _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(pool));
         _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(otherPool));
         _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(executor));
+        _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(token));
+        _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(otherToken));
 
         _switchToChain(Config.LASNA_CHAIN_ID);
         reactive = _deployReactive(leader);
@@ -216,14 +224,191 @@ contract WingmanReactiveTest is ReactiveTest {
         reactive.react(log);
     }
 
+    /// Each path that does work: the copy-buy request, tracking a new position (with its Sync subscription), and the
+    /// exit request.
     function test_react_gasStaysFarBelowTheCap() public {
-        IReactive.LogRecord memory log = _record(address(pool), IN, 0, 0, OUT, leader);
-        vm.prank(Config.SYSTEM_CONTRACT);
-        uint256 gasBefore = gasleft();
-        reactive.react(log);
-        uint256 used = gasBefore - gasleft();
-        console2.log("react() gas:", used);
-        assertLt(used, 300_000, "react() gets at most 900,000 gas");
+        uint256 copyBuy = _reactGas(_record(address(pool), IN, 0, 0, OUT, leader));
+        uint256 opened = _reactGas(
+            _positionRecord(
+                IWingmanExecutor.PositionOpened.selector, address(token), address(pool), _openedData(5e17, 9e26)
+            )
+        );
+        uint256 exit = _reactGas(_transferRecord(address(token), leader, makeAddr("buyer"), abi.encode(uint256(1))));
+        console2.log("react() gas, copy-buy request:", copyBuy);
+        console2.log("react() gas, PositionOpened:", opened);
+        console2.log("react() gas, exit request:", exit);
+        assertLt(copyBuy, 300_000, "react() gets at most 900,000 gas");
+        assertLt(opened, 300_000);
+        assertLt(exit, 300_000);
+    }
+
+    // ---------------------------------------------------------------- following the leader out
+
+    function test_constructor_subscribesToLeaderTransfersOfAnyToken() public {
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT,
+            abi.encodeCall(
+                ISubscriptionService.subscribe,
+                (
+                    Config.BASE_SEPOLIA_CHAIN_ID,
+                    address(0), // any token
+                    uint256(IERC20.Transfer.selector),
+                    uint256(uint160(leader)), // the sender
+                    OmniConstants.REACTIVE_IGNORE,
+                    OmniConstants.REACTIVE_IGNORE
+                )
+            )
+        );
+        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+    }
+
+    function test_setExecutor_subscribesToTheExecutorsPositionEvents() public {
+        WingmanReactive fresh = _deployReactive(makeAddr("other leader"));
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT,
+            abi.encodeCall(
+                ISubscriptionService.subscribe,
+                (
+                    Config.BASE_SEPOLIA_CHAIN_ID,
+                    address(executor),
+                    uint256(IWingmanExecutor.PositionOpened.selector),
+                    OmniConstants.REACTIVE_IGNORE,
+                    OmniConstants.REACTIVE_IGNORE,
+                    OmniConstants.REACTIVE_IGNORE
+                )
+            )
+        );
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT,
+            abi.encodeCall(
+                ISubscriptionService.subscribe,
+                (
+                    Config.BASE_SEPOLIA_CHAIN_ID,
+                    address(executor),
+                    uint256(IWingmanExecutor.PositionClosed.selector),
+                    OmniConstants.REACTIVE_IGNORE,
+                    OmniConstants.REACTIVE_IGNORE,
+                    OmniConstants.REACTIVE_IGNORE
+                )
+            )
+        );
+        vm.prank(follower);
+        fresh.setExecutor(address(executor));
+    }
+
+    function test_positionOpened_tracksThePoolAndSubscribesToItsSync() public {
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT, _syncSubscriptionCall(ISubscriptionService.subscribe.selector, address(pool))
+        );
+        _open(address(token), address(pool), 5e17, 9e26);
+        assertEq(reactive.poolOf(address(token)), address(pool));
+        (uint112 reserve0, uint112 reserve1) = reactive.reservesOf(address(pool));
+        assertEq(reserve0, 5e17);
+        assertEq(reserve1, 9e26);
+    }
+
+    function test_leaderTransferOfHeldToken_requestsExitWithRecordedReserves() public {
+        _emitPositionOpened(address(token), address(pool), 5e17, 9e26);
+        _react(FeeMode.Subsidized); // WingmanReactive starts tracking the pool
+        address buyer = makeAddr("buyer");
+        _emitTransfer(token, leader, buyer, 1);
+        CallbackResult[] memory r = _react(FeeMode.Subsidized);
+
+        assertEq(r.length, 1, "one callback");
+        assertEq(r[0].destChainId, Config.BASE_SEPOLIA_CHAIN_ID);
+        assertEq(r[0].recipient, address(executor));
+        assertEq(r[0].gasLimit, 1_000_000);
+        assertTrue(r[0].success, "the executor accepted it");
+        assertEq(executor.exitCalls(), 1);
+        assertEq(executor.lastSender(), address(reactive), "the network fills in WingmanReactive's address");
+        IWingmanExecutor.Exit memory expected = IWingmanExecutor.Exit({
+            eventId: keccak256(abi.encode(_transferRecord(address(token), leader, buyer, abi.encode(uint256(1))))),
+            txHash: bytes32(0),
+            logIndex: 0,
+            token: address(token),
+            reserve0: 5e17,
+            reserve1: 9e26,
+            kind: IWingmanExecutor.ExitKind.LeaderExit
+        });
+        assertEq(abi.encode(executor.lastExit()), abi.encode(expected), "delivered exit");
+    }
+
+    function test_syncAfterPositionOpened_updatesTheExitBenchmark() public {
+        _emitPositionOpened(address(token), address(pool), 5e17, 9e26);
+        _react(FeeMode.Subsidized); // tracks the pool; the Sync subscription takes effect when this cycle ends
+        _emitSync(pool, 6e17, 8e26);
+        _react(FeeMode.Subsidized);
+        (uint112 reserve0, uint112 reserve1) = reactive.reservesOf(address(pool));
+        assertEq(reserve0, 6e17);
+        assertEq(reserve1, 8e26);
+
+        _emitTransfer(token, leader, makeAddr("buyer"), 1);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 1);
+        assertEq(executor.lastExit().reserve0, 6e17, "the exit carries the latest Sync");
+        assertEq(executor.lastExit().reserve1, 8e26);
+    }
+
+    function test_leaderTransferOfTokenNotHeld_requestsNothing() public {
+        _emitPositionOpened(address(token), address(pool), 5e17, 9e26);
+        _react(FeeMode.Subsidized);
+        _emitTransfer(otherToken, leader, makeAddr("buyer"), 1);
+        _react(FeeMode.Subsidized);
+        assertEq(_callbackRequests(), 0);
+    }
+
+    /// Anyone can make a token emit a Transfer from the leader that moves nothing: most ERC-20s let
+    /// transferFrom(leader, anyone, 0) through without an allowance (address poisoning uses it).
+    function test_transferThatMovesNothing_requestsNothing() public {
+        _open(address(token), address(pool), 5e17, 9e26);
+        assertEq(reactive.poolOf(address(token)), address(pool), "held, so only the transfer itself can stop it");
+        IReactive.LogRecord memory zero =
+            _transferRecord(address(token), leader, makeAddr("poisoner"), abi.encode(uint256(0)));
+        IReactive.LogRecord memory nft = _transferRecord(address(token), leader, makeAddr("buyer"), ""); // ERC-721
+        nft.topic3 = 7; // the token id is indexed, so there is no data
+        nft.opCode = 4;
+        IReactive.LogRecord memory twoWords =
+            _transferRecord(address(token), leader, makeAddr("buyer"), abi.encode(uint256(1), uint256(2)));
+
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.startPrank(Config.SYSTEM_CONTRACT);
+        reactive.react(zero);
+        reactive.react(nft);
+        reactive.react(twoWords);
+        vm.stopPrank();
+    }
+
+    function test_positionClosed_unsubscribesWithTheSameArguments() public {
+        _open(address(token), address(pool), 5e17, 9e26);
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT, _syncSubscriptionCall(ISubscriptionService.unsubscribe.selector, address(pool))
+        );
+        _close(address(token), address(pool));
+        assertEq(reactive.poolOf(address(token)), address(0));
+        (uint112 reserve0,) = reactive.reservesOf(address(pool));
+        assertEq(reserve0, 0);
+
+        // Logs the network delivers before the unsubscription takes effect change nothing.
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.startPrank(Config.SYSTEM_CONTRACT);
+        reactive.react(_syncRecord(address(pool), 6e17, 8e26));
+        reactive.react(_transferRecord(address(token), leader, makeAddr("buyer"), abi.encode(uint256(1))));
+        vm.stopPrank();
+        (reserve0,) = reactive.reservesOf(address(pool));
+        assertEq(reserve0, 0, "a late Sync does not track the pool again");
+    }
+
+    function test_reopenedPosition_isTrackedAgain() public {
+        _open(address(token), address(pool), 5e17, 9e26);
+        _close(address(token), address(pool));
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT, _syncSubscriptionCall(ISubscriptionService.subscribe.selector, address(pool))
+        );
+        _open(address(token), address(pool), 6e17, 8e26);
+        assertEq(reactive.poolOf(address(token)), address(pool));
+        (uint112 reserve0, uint112 reserve1) = reactive.reservesOf(address(pool));
+        assertEq(reserve0, 6e17);
+        assertEq(reserve1, 8e26);
     }
 
     // ---------------------------------------------------------------- owner
@@ -316,6 +501,132 @@ contract WingmanReactiveTest is ReactiveTest {
         _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
         pool_.emitSwap(amount0In, amount1In, amount0Out, amount1Out, to);
         _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    /// @dev The executor stand-in emits PositionOpened on Base Sepolia.
+    function _emitPositionOpened(address token_, address pool_, uint112 reserve0, uint112 reserve1) internal {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        executor.emitPositionOpened(token_, pool_, reserve0, reserve1);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    function _emitSync(SwapEmitter pool_, uint112 reserve0, uint112 reserve1) internal {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        pool_.emitSync(reserve0, reserve1);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    function _emitTransfer(TransferEmitter token_, address from, address to, uint256 value) internal {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        token_.emitTransfer(from, to, value);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    /// @dev Gas of one react() call made the way the system contract makes it.
+    function _reactGas(IReactive.LogRecord memory log) internal returns (uint256 used) {
+        vm.prank(Config.SYSTEM_CONTRACT);
+        uint256 gasBefore = gasleft();
+        reactive.react(log);
+        used = gasBefore - gasleft();
+    }
+
+    /// @dev A Transfer LogRecord as test-lib builds it (see _record): sender in topic1, recipient in topic2.
+    function _transferRecord(address token_, address from, address to, bytes memory data)
+        internal
+        view
+        returns (IReactive.LogRecord memory)
+    {
+        return IReactive.LogRecord({
+            chainId: Config.BASE_SEPOLIA_CHAIN_ID,
+            contractAddress: token_,
+            topic0: uint256(IERC20.Transfer.selector),
+            topic1: uint256(uint160(from)),
+            topic2: uint256(uint160(to)),
+            topic3: 0,
+            data: data,
+            blockNumber: block.number,
+            opCode: 3,
+            blockHash: 0,
+            txHash: 0,
+            logIndex: 0
+        });
+    }
+
+    function _syncRecord(address pool_, uint112 reserve0, uint112 reserve1)
+        internal
+        view
+        returns (IReactive.LogRecord memory)
+    {
+        return IReactive.LogRecord({
+            chainId: Config.BASE_SEPOLIA_CHAIN_ID,
+            contractAddress: pool_,
+            topic0: uint256(IUniswapV2Pair.Sync.selector),
+            topic1: 0,
+            topic2: 0,
+            topic3: 0,
+            data: abi.encode(reserve0, reserve1),
+            blockNumber: block.number,
+            opCode: 1,
+            blockHash: 0,
+            txHash: 0,
+            logIndex: 0
+        });
+    }
+
+    /// @dev A PositionOpened or PositionClosed LogRecord from the executor: token in topic1, pool in topic2.
+    function _positionRecord(bytes32 topic0, address token_, address pool_, bytes memory data)
+        internal
+        view
+        returns (IReactive.LogRecord memory)
+    {
+        return IReactive.LogRecord({
+            chainId: Config.BASE_SEPOLIA_CHAIN_ID,
+            contractAddress: address(executor),
+            topic0: uint256(topic0),
+            topic1: uint256(uint160(token_)),
+            topic2: uint256(uint160(pool_)),
+            topic3: 0,
+            data: data,
+            blockNumber: block.number,
+            opCode: 3,
+            blockHash: 0,
+            txHash: 0,
+            logIndex: 0
+        });
+    }
+
+    /// @dev PositionOpened's data with the pool's reserves after the buy; WingmanReactive reads nothing else.
+    function _openedData(uint112 reserve0, uint112 reserve1) internal pure returns (bytes memory) {
+        return abi.encode(uint256(0), uint256(0), reserve0, reserve1, uint256(0), uint256(0));
+    }
+
+    /// @dev WingmanReactive handles the executor's PositionOpened, delivered directly as the system contract.
+    function _open(address token_, address pool_, uint112 reserve0, uint112 reserve1) internal {
+        vm.prank(Config.SYSTEM_CONTRACT);
+        reactive.react(
+            _positionRecord(IWingmanExecutor.PositionOpened.selector, token_, pool_, _openedData(reserve0, reserve1))
+        );
+    }
+
+    function _close(address token_, address pool_) internal {
+        vm.prank(Config.SYSTEM_CONTRACT);
+        reactive.react(
+            _positionRecord(IWingmanExecutor.PositionClosed.selector, token_, pool_, abi.encode(uint256(0), uint256(0)))
+        );
+    }
+
+    /// @dev The call that subscribes to `pool_`'s Sync, or with unsubscribe's selector stops it. Both must take
+    ///      exactly these arguments, or the unsubscription matches nothing and the pool keeps costing lREACT.
+    function _syncSubscriptionCall(bytes4 selector, address pool_) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(
+            selector,
+            Config.BASE_SEPOLIA_CHAIN_ID,
+            pool_,
+            uint256(IUniswapV2Pair.Sync.selector),
+            OmniConstants.REACTIVE_IGNORE,
+            OmniConstants.REACTIVE_IGNORE,
+            OmniConstants.REACTIVE_IGNORE
+        );
     }
 
     /// @dev The LogRecord test-lib builds for that Swap (ReactEngine._toLogRecord): the SwapEmitter's caller is the

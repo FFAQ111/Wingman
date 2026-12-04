@@ -48,10 +48,11 @@ contract WingmanReactive is AbstractReactive {
     event ExecutorSet(address executor);
     error NotOwner();
     error ExecutorAlreadySet();
+    error ZeroAddress();
 
-    constructor(uint256 tradingChainId, address leader) payable; // subscribes
+    constructor(uint256 tradingChainId, address leader) payable; // subscribes; refuses a zero leader
     function react(LogRecord calldata log) external;             // onlySystem
-    function setExecutor(address executor_) external;            // onlyOwner, once
+    function setExecutor(address executor_) external;            // onlyOwner, once, not address(0)
     function withdraw(uint256 amount) external;                  // onlyOwner, pays OWNER only
     function coverDebt() external;
 }
@@ -62,7 +63,8 @@ contract WingmanReactive is AbstractReactive {
 任何一步不過就 return：
 1. topic0 不是 Swap（之後的項目會加別的訂閱，所以用 topic0 分派）
 2. executor 還沒設
-3. 解出 data 的四個 amount；只有「amount0In > 0、amount1Out > 0、另外兩個是 0」或反過來，才可能是買單
+3. data 不是 128 bytes（四個 uint256）就 return：任何人都能發 topic0 相同、data 亂填的事件，直接 decode 會 revert。
+   解出四個 amount；只有「amount0In > 0、amount1Out > 0、另外兩個是 0」或反過來，才可能是買單
 4. 組 `LeaderSwap`：eventId = `keccak256(abi.encode(log))`、txHash = `bytes32(log.txHash)`、logIndex、
    pool = `log.contractAddress`、leader = `address(uint160(log.topic2))`、四個 amount
 5. `SYSTEM.requestCallbackV_1_0({ chainId: TRADING_CHAIN_ID, recipient: executor, gasLimit: CALLBACK_GAS_LIMIT,
@@ -87,6 +89,8 @@ contract WingmanReactive is AbstractReactive {
 - 不重複檢查 chainId、topic2：訂閱已經保證
 - 建構子 payable，部署時直接注資
 - owner 檢查和 executor 一樣：`onlyOwner` 修飾符包一個 private 函式（forge lint）
+- 建構子的 leader、`setExecutor` 的參數拒絕 address(0)（`ZeroAddress`）：forge lint 的 missing-zero-check 會報；
+  零 leader 等於誰都不跟，executor 設成零又不算設過（寫計畫時補）
 
 ## 留給實作
 命名細節、NatSpec、測試輔助合約的寫法；量出一次 `react()` 的 gas，確認遠低於 90 萬

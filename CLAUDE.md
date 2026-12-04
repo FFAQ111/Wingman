@@ -166,10 +166,12 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 12/4 前（第一版）：
 - [x] 測試市場：迷因幣、發射平台、工廠、池子、router，加上 IUniswapV2 和寫死 topic0 的測試
 - [x] executor 買進
-- [ ] Reactive 訂閱 Swap、請求回調（設計已確認：docs/superpowers/specs/2026-12-04-reactive-swap-design.md，下一步寫計畫）
+- [ ] Reactive 訂閱 Swap、請求回調（計畫：docs/superpowers/plans/2026-12-04-reactive-swap.md，下一步照計畫實作）
 - [ ] EndToEnd 買進測試（含兩個 eventId 測試）
 - [ ] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
-      （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）
+      （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）。
+      兼做「Reactive 訂閱 Swap」那一項（Native 執行）的整體檢查，那一項做完不另外審；
+      一併看 .superpowers/sdd/2026-12-04-reactive-swap/progress.md 裡的 Ruling
 - [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」
 
 12/6 前：
@@ -186,4 +188,6 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   - 容許滑價：使用者可設的 exitSlippageBps，預設要寬。基準不含 leader 自己砸出的價差，迷因幣池子又淺，太緊等於賣不掉
   - 不用止損價當底線：leader 一賣可能直接跌穿止損價，兩條出場路徑同時失效，倉位卡住
   - owner 手動平倉當最後退路（所得只轉回 owner）：自動出場失敗時，回調不會自己重試
+- 做止盈止損的動態訂閱時，加一個 owner 可呼叫的取消訂閱，當作正式的停止跟單方式
+  （目前只能提光 WingmanReactive 的 lREACT，讓它欠費停擺）
 - 交件前：CLAUDE.md 要不要翻成英文

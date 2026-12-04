@@ -2,7 +2,12 @@
 # Follows Wingman's loop on the testnets: the leader's Swap on Base Sepolia, the Reactive transaction on Lasna that
 # reacted to it, and the executor's callback on Base Sepolia.
 #
+#   bash script/trace.sh <tx hash>  follow the leader's buy in that Base Sepolia transaction to its callback, timed
 #   bash script/trace.sh --status   check what would stall the loop silently: subscription, wiring, fees, WETH
+#
+# The origin transaction hash links the hops: WingmanReactive puts it in the callback payload, so it appears in the
+# system contract's CallbackRequest on Lasna, and the executor indexes it in CallbackHandled. A hop that has not
+# appeared yet is polled for up to TRACE_WAIT_SECONDS (default 180).
 #
 # Needs cast (Foundry) and jq, and .env with BASE_SEPOLIA_RPC_URL, LASNA_RPC_URL, REACTIVE and EXECUTOR. Variables
 # already in the environment win over .env, and the first line for a name wins, the way forge reads .env.
@@ -11,9 +16,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Network constants, as in script/Config.sol.
+BASE_SEPOLIA_CHAIN_ID=84532
 SYSTEM=0x8888888888888888888888888888888888888888 # Reactive system contract on Lasna
 PROXY=0x476F44b11F5C942c58f4c8E3d0300E5710743585  # Reactive callback proxy on Base Sepolia
 WETH=0x4200000000000000000000000000000000000006   # WETH9 predeploy on Base Sepolia
+# eth_getLogs block ranges the public RPCs accept: sepolia.base.org at most 200, lasna-rpc.rnk.dev at most 50,000.
+BASE_LOG_RANGE=200
+LASNA_LOG_RANGE=50000
+BASESCAN=https://sepolia.basescan.org/tx/
+REACTSCAN=https://lasna.reactscan.net/tx/
+# IWingmanExecutor.Status, in order; the enum only grows at the end.
+STATUS_NAMES=(Bought Duplicate NotFactoryPool NotWethPool NotLaunched NotBuy LeaderTooSmall LeaderSold Holding
+  MaxPositions DailyCap NoFunds PriceDrift)
 
 usage() {
   sed -n 's/^#   //p' "${BASH_SOURCE[0]}" >&2
@@ -135,11 +149,130 @@ status_report() {
   [ "$PROBLEMS" -eq 0 ]
 }
 
+block_time() { "$1" block "$2" -f timestamp 2> /dev/null; } # base|lasna, block number
+utc() { date -u -d "@$1" '+%Y-%m-%d %H:%M:%S UTC'; }
+
+# eth_getLogs as a JSON array, retried: a load-balanced public RPC can refuse a range that ends at a head one of its
+# nodes has not reached yet.
+get_logs() { # base|lasna, cast logs arguments...
+  local chain=$1 out _
+  shift
+  for _ in 1 2 3; do
+    if out=$("$chain" logs --json "$@" 2> /dev/null) && jq -e 'type == "array"' <<< "$out" > /dev/null 2>&1; then
+      printf '%s' "$out"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# The Reactive hop: the system contract's CallbackRequest from REACTIVE to EXECUTOR whose payload carries the origin
+# hash, searched backwards from Lasna's head. A window that starts before the origin transaction ends the search.
+# Sets REQUEST to "<tx hash> <block>" once found.
+find_request() { # origin tx hash (lowercase), origin timestamp
+  local to from found start_time
+  to=$(lasna block-number 2> /dev/null) || return 0
+  while [ "$to" -gt 0 ] && [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    from=$((to > LASNA_LOG_RANGE ? to - LASNA_LOG_RANGE + 1 : 1))
+    found=$(get_logs lasna --address "$SYSTEM" --from-block "$from" --to-block "$to" "$CALLBACK_REQUEST" \
+      "$(cast to-uint256 "$BASE_SEPOLIA_CHAIN_ID")" "$(cast to-uint256 "$REACTIVE")" "$(cast to-uint256 "$EXECUTOR")" |
+      jq -r --arg hash "${1#0x}" \
+        'map(select(.data | ascii_downcase | contains($hash)))[0] // empty | "\(.transactionHash) \(.blockNumber)"') ||
+      return 0
+    if [ -n "$found" ]; then
+      REQUEST="${found% *} $(cast to-dec "${found#* }")"
+      return 0
+    fi
+    start_time=$(block_time lasna "$from") || return 0
+    [ "$start_time" -ge "$2" ] || return 0
+    to=$((from - 1))
+  done
+}
+
+# The callback hop: the executor's CallbackHandled whose txHash topic is the origin, searched forward from the origin's
+# block in windows the public RPC accepts. NEXT_BASE_BLOCK keeps the position between polls. Sets CALLBACK to
+# "<tx hash> <block> <status index>" once found.
+find_callback() { # origin tx hash (lowercase)
+  local head to found data
+  head=$(base block-number 2> /dev/null) || return 0
+  while [ "$NEXT_BASE_BLOCK" -le "$head" ] && [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    to=$((NEXT_BASE_BLOCK + BASE_LOG_RANGE - 1 < head ? NEXT_BASE_BLOCK + BASE_LOG_RANGE - 1 : head))
+    found=$(get_logs base --address "$EXECUTOR" --from-block "$NEXT_BASE_BLOCK" --to-block "$to" "$CALLBACK_HANDLED" |
+      jq -r --arg hash "$1" \
+        'map(select(.topics[2] | ascii_downcase == $hash))[0] // empty | "\(.transactionHash) \(.blockNumber) \(.data)"') ||
+      return 0
+    if [ -n "$found" ]; then
+      read -r -a found <<< "$found"
+      data=${found[2]#0x}
+      CALLBACK="${found[0]} $(cast to-dec "${found[1]}") $(cast to-dec "0x${data:64:64}")"
+      return 0
+    fi
+    NEXT_BASE_BLOCK=$((to + 1))
+  done
+}
+
+trace_one() { # origin tx hash
+  local tx receipt origin_block origin_time hop shown_request="" shown_callback="" fields seconds
+  tx=$(lower "$1")
+  [[ $tx =~ ^0x[0-9a-f]{64}$ ]] || die "not a transaction hash: $1"
+  receipt=$(base receipt "$tx" --async --json 2> /dev/null) || die "no receipt for $tx on Base Sepolia (yet?)"
+  [ "$(jq -r .status <<< "$receipt")" = 0x1 ] || die "$tx reverted on Base Sepolia"
+  origin_block=$(cast to-dec "$(jq -r .blockNumber <<< "$receipt")")
+  origin_time=$(block_time base "$origin_block")
+  if ! jq -e --arg swap "$SWAP" 'any(.logs[]; .topics[0] == $swap)' <<< "$receipt" > /dev/null; then
+    echo "note: this transaction emitted no Swap, so there is no leader buy in it to copy"
+  fi
+  printf '%-12s %-13s block %-10s %s\n%-12s %s%s\n' "Leader buy" "Base Sepolia" "$origin_block" \
+    "$(utc "$origin_time")" "" "$BASESCAN" "$tx"
+
+  REQUEST="" CALLBACK="" NEXT_BASE_BLOCK=$origin_block
+  DEADLINE=$(($(date +%s) + ${TRACE_WAIT_SECONDS:-180}))
+  while :; do
+    [ -n "$REQUEST" ] || find_request "$tx" "$origin_time"
+    [ -n "$CALLBACK" ] || find_callback "$tx"
+    if [ -n "$REQUEST" ] && [ -z "$shown_request" ]; then
+      read -r -a fields <<< "$REQUEST"
+      seconds=$(($(block_time lasna "${fields[1]}") - origin_time))
+      printf '%-12s %-13s block %-10s +%ss\n%-12s %s%s\n' "Reactive" "Lasna" "${fields[1]}" "$seconds" \
+        "" "$REACTSCAN" "${fields[0]}"
+      shown_request=1
+    fi
+    if [ -n "$CALLBACK" ] && [ -n "$shown_request" ] && [ -z "$shown_callback" ]; then
+      read -r -a fields <<< "$CALLBACK"
+      seconds=$(($(block_time base "${fields[1]}") - origin_time))
+      printf '%-12s %-13s block %-10s +%ss  %s\n%-12s %s%s\n' "Callback" "Base Sepolia" "${fields[1]}" "$seconds" \
+        "${STATUS_NAMES[${fields[2]}]:-status ${fields[2]}}" "" "$BASESCAN" "${fields[0]}"
+      shown_callback=1
+    fi
+    [ -z "$shown_callback" ] || return 0
+    [ "$(date +%s)" -lt "$DEADLINE" ] || break
+    sleep 3
+  done
+
+  [ -n "$shown_request" ] || printf '%-12s %-13s not found after %ss\n' "Reactive" "Lasna" "${TRACE_WAIT_SECONDS:-180}"
+  if [ -n "$CALLBACK" ]; then
+    hop="found (${CALLBACK%% *}), but the Lasna hop above is missing"
+  else
+    hop="not found after ${TRACE_WAIT_SECONDS:-180}s"
+  fi
+  printf '%-12s %-13s %s\n\n' "Callback" "Base Sepolia" "$hop"
+  status_report || true
+  return 1
+}
+
 for tool in cast jq; do command -v "$tool" > /dev/null || die "$tool is required"; done
+CALLBACK_REQUEST=$(cast sig-event "CallbackRequest(uint256,address,address,uint8,bytes)")
+CALLBACK_HANDLED=$(cast sig-event "CallbackHandled(bytes32,bytes32,uint256,uint8)")
+SWAP=$(cast sig-event "Swap(address,uint256,uint256,uint256,uint256,address)")
 case "${1:-}" in
   --status)
     load_env
     status_report
+    ;;
+  0x*)
+    load_env
+    trace_one "$1"
     ;;
   *) usage ;;
 esac

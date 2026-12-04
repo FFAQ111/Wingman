@@ -215,6 +215,61 @@ contract WingmanExecutorTest is Test {
         _assertStatus(_deliver(swap), IWingmanExecutor.Status.LeaderSold);
     }
 
+    // ---------------------------------------------------------------- the follower's limits
+
+    function test_skips_tokenAlreadyHeld() public {
+        (address token,) = _launch(POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.Holding);
+    }
+
+    function test_skips_whenPositionsAreFull() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.maxPositions = 1;
+        _setLimits(limits);
+        (address a,) = _launch(POOL_ETH);
+        (address b,) = _launch(POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(a, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        _assertStatus(_deliver(_leaderBuys(b, LEADER_BUY)), IWingmanExecutor.Status.MaxPositions);
+    }
+
+    function test_skips_overDailyCap_thenNextUtcDayBuys() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.dailyCap = 0.01 ether; // two buys of 0.005
+        _setLimits(limits);
+        (address a,) = _launch(POOL_ETH);
+        (address b,) = _launch(POOL_ETH);
+        (address c,) = _launch(POOL_ETH);
+        vm.warp(10 days + 23 hours);
+        _assertStatus(_deliver(_leaderBuys(a, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        _assertStatus(_deliver(_leaderBuys(b, LEADER_BUY)), IWingmanExecutor.Status.Bought); // exactly at the cap
+        _assertStatus(_deliver(_leaderBuys(c, LEADER_BUY)), IWingmanExecutor.Status.DailyCap);
+        vm.warp(11 days); // midnight UTC
+        _assertStatus(_deliver(_leaderBuys(c, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        assertEq(executor.spentToday(), 0.005 ether);
+    }
+
+    function test_skips_withoutEnoughAllowance_thenBuysAtExactAllowance() public {
+        (address a,) = _launch(POOL_ETH);
+        (address b,) = _launch(POOL_ETH);
+        vm.prank(follower);
+        weth.approve(address(executor), 0.005 ether - 1);
+        uint256 before = weth.balanceOf(follower);
+        _assertStatus(_deliver(_leaderBuys(a, LEADER_BUY)), IWingmanExecutor.Status.NoFunds);
+        assertEq(weth.balanceOf(follower), before);
+        vm.prank(follower);
+        weth.approve(address(executor), 0.005 ether);
+        _assertStatus(_deliver(_leaderBuys(b, LEADER_BUY)), IWingmanExecutor.Status.Bought);
+    }
+
+    function test_skips_withoutEnoughWethBalance() public {
+        (address a,) = _launch(POOL_ETH);
+        uint256 balance = weth.balanceOf(follower); // read first: a call inside the arguments would use up the prank
+        vm.prank(follower);
+        weth.transfer(makeAddr("cold wallet"), balance - (0.005 ether - 1));
+        _assertStatus(_deliver(_leaderBuys(a, LEADER_BUY)), IWingmanExecutor.Status.NoFunds);
+    }
+
     // ---------------------------------------------------------------- owner
 
     function test_setLimits_onlyOwner() public {

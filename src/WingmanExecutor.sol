@@ -141,7 +141,16 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         // At least what this buy gave the leader, so a dust transfer to a leader who sold does not count.
         if (IERC20(token).balanceOf(swap.leader) < tokenOut) return Status.LeaderSold;
 
+        if (positionOf[token] != 0) return Status.Holding;
+        if (openPositions >= limits_.maxPositions) return Status.MaxPositions;
         uint256 amount = wethIn < limits_.maxPerTrade ? wethIn : limits_.maxPerTrade;
+        // The daily budget is per UTC day by design; a validator can only nudge a buy across midnight.
+        uint256 today = block.timestamp / 1 days;
+        // forge-lint: disable-next-line(block-timestamp)
+        uint256 spent = today == spentDay ? spentToday : 0;
+        if (spent + amount > limits_.dailyCap) return Status.DailyCap;
+        // Checked here so that transferFrom below cannot fail: a skipped buy returns, it never reverts.
+        if (WETH.allowance(OWNER, address(this)) < amount || WETH.balanceOf(OWNER) < amount) return Status.NoFunds;
 
         // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed
         (uint256 reserve0, uint256 reserve1,) = IUniswapV2Pair(pool).getReserves();
@@ -149,10 +158,7 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         uint256 amountInWithFee = amount * (BPS - FEE_BPS);
         uint256 out = amountInWithFee * tokenReserve / (wethReserve * BPS + amountInWithFee);
 
-        // The daily budget is per UTC day by design; a validator can only nudge a buy across midnight.
-        uint256 today = block.timestamp / 1 days;
-        // forge-lint: disable-next-line(block-timestamp)
-        spentToday = (today == spentDay ? spentToday : 0) + amount;
+        spentToday = spent + amount;
         spentDay = today;
         positionOf[token] = out;
         ++openPositions;

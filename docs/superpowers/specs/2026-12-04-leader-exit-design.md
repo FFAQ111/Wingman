@@ -269,6 +269,19 @@ Fable 跑測試時用自己的 `--out`、`--cache-path`，不和主視窗搶同�
   止盈止損（下一項）或手動平倉
 - 持倉期間池子的每筆交易（Sync）、leader 的每筆轉出（任何代幣）都觸發一次 react()，都要付 lREACT
 
+## 實作後的審查（Fable，2026-12-04）
+八個 commit 沒有會擋住測試網實跑的錯誤。四個設計上的漏洞，決定如下（細節寫進 CLAUDE.md 的已知限制）：
+1. 出場在容許滑價內會被夾（leader 的 Transfer 公開、回調要幾秒）→ 寫進已知限制；之後可改用 leader 賣出後那筆 Sync
+   當基準、配較緊的滑價（待決定）
+2. 出場基準可能是舊的（Sync 訂閱生效前、欠費期間的 Sync 收不到）→ 寫進已知限制；`trace.sh --status` 比對
+   WingmanReactive 記的基準和池子現在的儲備量，不一致就報 PROBLEM（07 的預演用的是後者）。不改 07：它跑在 Base 的
+   fork 上讀不到 Lasna，改成跨鏈腳本後 fork 測試的替身地址也會失效
+3. 換不到 WETH 的倉位關不掉 → 止盈止損那一項加 owner 放棄倉位的函式；在那之前寫進已知限制
+4. WingmanReactive 漏掉 PositionClosed 時追蹤清不掉 → 止盈止損那一項加 owner 清除追蹤的函式；在那之前寫進已知限制
+另補一條限制：任何人都能呼叫被追蹤池子的 sync()，讓 WingmanReactive 多付 react() 的費用。
+小問題：trace 一筆交易只顯示第一個回調（寫進說明，手上沒有一筆觸發兩個回調的鏈上資料可驗證）；trace.sh 的註解、
+CLAUDE.md 的 IWETH 說明已改；CLAUDE.md 的進度等測試網跑通才勾。
+
 ## 給 README 和影片（之後那一項用）
 - README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值（比照 maxDriftBps）
 - 影片主動講一句：跟著 leader 進出一趟約虧 5.4%，是淺池子的手續費和價差造成的。止盈做完後，影片主打「價格上漲後自動止盈」

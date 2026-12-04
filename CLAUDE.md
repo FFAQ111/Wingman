@@ -29,7 +29,7 @@ src/
   interfaces/
     IWingmanExecutor.sol   跨鏈介面：回調函式和事件只定義在這裡
     IUniswapV2.sol         V2 的 Swap / Sync 事件和池子、工廠函式
-    IWETH.sol              WETH9 的 deposit（demo 用；測試網用預部署的 WETH）
+    IWETH.sol              WETH9 的 deposit、withdraw（demo 用；測試網用預部署的 WETH）
     ILaunchpad.sol         白名單發射平台的 isLaunched（防貔貅盤）
   demo/                    測試市場（0.8.29 自己寫的最小版）：MemeToken（迷因幣）、Launchpad（發射平台）、
                            V2Factory / V2Pair（工廠、池子）、讓 demo 帳號用原生 ETH 買賣的最小 V2Router
@@ -124,7 +124,17 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
     （官方文件沒查到順序保證）
   - leader 自己砸出的價差超過 exitSlippageBps 時，出場會被擋（ExitSlippage）。回調不會重試，倉位要等 leader
     下一次轉出、止盈止損或手動平倉
-  - 持倉期間池子的每筆交易（Sync）、leader 的每筆轉出（任何代幣）都觸發一次 react()，都要付 lREACT
+  - 持倉期間池子的每筆交易（Sync）、leader 的每筆轉出（任何代幣）都觸發一次 react()，都要付 lREACT；
+    任何人都能呼叫被追蹤池子的 sync()，讓 WingmanReactive 每次多付一筆
+  - 出場在容許滑價內會被夾：leader 的 Transfer 是公開訊號，回調要幾秒才到，有人可以先砸盤（不超過容許範圍）、
+    讓我們照樣賣出、再買回。每個倉位最多被夾走約 exitSlippageBps 減去 leader 自己砸出的價差（demo：20% − 4.8%）
+  - 出場基準可能是舊的：從跟買到 Sync 訂閱生效之間、或 WingmanReactive 欠費暫停期間的 Sync 都收不到。
+    空窗內價格上漲，基準偏低，可被夾的空間更大；下跌超過 exitSlippageBps，每次出場都回 ExitSlippage，要手動平倉。
+    07 的預演用池子現在的儲備量當基準，`trace.sh --status` 會比對兩者
+  - 換不到 WETH 的倉位關不掉：池子的 WETH 被抽乾（主網可以直接撤流動性）、整個倉位換不到 1 wei 時，onExit 和
+    closePosition 都賣不掉，倉位永遠占一個名額，WingmanReactive 也繼續為那個池子的 Sync 付 lREACT
+  - WingmanReactive 漏掉 PositionClosed（例如當時欠費）時追蹤清不掉：leader 之後轉出那個幣都多一筆回調費
+    （NoPosition），Sync 也繼續扣 lREACT
 
 ## 交易方式
 - executor 不經過 router，直接對池子交易：
@@ -210,12 +220,15 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [ ] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
       demo 的 leader 賣出和砸盤要用）
 - [ ] 止盈止損（Sync 追蹤和欄位已在 leader 出場那一項做好；剩下比價觸發、冷卻時間、executor 抵達時的現價複查、
-      WingmanReactive 加 WETH 地址；要重新部署）
+      WingmanReactive 加 WETH 地址；要重新部署）。順便加兩個 owner 函式（leader 出場審查的第 3、4 項）：
+      executor 放棄換不到 WETH 的倉位（刪倉位、發 wethOut 為 0 的 PositionClosed），WingmanReactive 清除某個幣的追蹤
+      並取消 Sync 訂閱（漏掉 PositionClosed 時用；可和下面「取消訂閱停止跟單」一起做）
 - [ ] README、架構圖、demo 影片（Fable）。README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值
       （比照 maxDriftBps）；影片主動講一句：跟著 leader 進出一趟約虧 5.4%，是淺池子的手續費和價差造成的；
       止盈做完後，影片主打「價格上漲後自動止盈」
 
 待決定：
+- 出場基準改用 leader 賣出後那筆 Sync、配較緊的滑價，縮小被夾的空間（第一版寫進已知限制）
 - Reactive 訂閱工廠的 PairCreated、只認登記過的池子，擋掉假事件的回調費（第一版不做；demo 的 V2Factory 目前沒發 PairCreated，要補）
 - 加一個 owner 可呼叫的取消訂閱，當作正式的停止跟單方式（做止盈止損時決定；目前只能提光 WingmanReactive 的
   lREACT，讓它欠費停擺）

@@ -9,7 +9,8 @@
 #
 # The origin transaction hash links the hops: WingmanReactive puts it in the callback payload, so it appears in the
 # system contract's CallbackRequest on Lasna, and the executor indexes it in CallbackHandled. A hop that has not
-# appeared yet is polled for up to TRACE_WAIT_SECONDS (default 180).
+# appeared yet is polled for up to TRACE_WAIT_SECONDS (default 180). A transaction that sets off more than one callback
+# (one that both buys and moves a held token out, say) shows only its first.
 #
 # Needs cast (Foundry) and jq, and .env with BASE_SEPOLIA_RPC_URL, LASNA_RPC_URL, REACTIVE and EXECUTOR (TOKEN too for
 # its position in --status). Variables
@@ -118,7 +119,7 @@ subscription_report() { # name, filter_state arguments...
 # TOKEN's position: held by the executor, tracked by WingmanReactive, and its pool's Sync subscription active. Step 07
 # is followed only once all three hold; with no position (not bought yet, or already sold) there is nothing to follow.
 position_report() {
-  local tokens pool state
+  local tokens pool state recorded current
   tokens=$(number "$(base call "$EXECUTOR" "positionOf(address)(uint256,uint256,uint256)" "$TOKEN" 2> /dev/null || true)")
   if [ -z "$tokens" ]; then
     report "Position in TOKEN" problem "cannot read positionOf(TOKEN) on the executor"
@@ -136,7 +137,18 @@ position_report() {
   fi
   state=$(filter_state "$pool" "$SYNC" null null null)
   case $state in
-    active) report "Position in TOKEN" ok "executor holds $tokens; WingmanReactive tracks pool $pool; Sync subscription active" ;;
+    active)
+      # The exit's benchmark is what WingmanReactive recorded; step 07's rehearsal uses the pool's reserves instead.
+      recorded=$(lasna call "$REACTIVE" "reservesOf(address)(uint112,uint112)" "$pool" 2> /dev/null |
+        awk '{ printf "%s ", $1 }') || recorded=""
+      current=$(base call "$pool" "getReserves()(uint112,uint112,uint32)" 2> /dev/null |
+        awk 'NR <= 2 { printf "%s ", $1 }') || current=""
+      if [ -n "$recorded" ] && [ "$recorded" = "$current" ]; then
+        report "Position in TOKEN" ok "executor holds $tokens; WingmanReactive tracks pool $pool (Sync active), benchmark = reserves now"
+      else
+        report "Position in TOKEN" problem "WingmanReactive's benchmark (${recorded:-?}) is not the pool's reserves now (${current:-?}): a Sync not seen yet, or missed; step 07's rehearsal assumes they match"
+      fi
+      ;;
     absent) report "Position in TOKEN" problem "WingmanReactive tracks pool $pool, but its Sync subscription is not active yet" ;;
     inactive) report "Position in TOKEN" problem "the Sync subscription on $pool is inactive: WingmanReactive owes lREACT" ;;
     *) report "Position in TOKEN" problem "could not read rnk_getFilters from $LASNA_RPC_URL" ;;
@@ -343,8 +355,9 @@ trace_one() { # origin tx hash
 
 # The last N callback requests from WingmanReactive, newest first, each followed to its callback without waiting.
 # CallbackRequest's data is abi.encode(version, abi.encode(config)), and the payload inside the config starts with
-# onLeaderSwap's selector, address(0), eventId, txHash: the origin hash sits at hex characters 714-777 of the data
-# (after "0x"), which the first testnet run confirmed.
+# the callback's selector (onLeaderSwap or onExit), address(0), eventId, txHash: LeaderSwap and Exit both begin with
+# eventId and txHash, so the origin hash sits at hex characters 714-777 of the data (after "0x") for either, which
+# the first testnet run confirmed for onLeaderSwap.
 recent() { # n
   local n=$1 to from logs item origin lasna_tx lasna_block receipt origin_block origin_time reactive_s callback_s
   local -a items=() batch=() fields=() latencies=()

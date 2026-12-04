@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Follows Wingman's loop on the testnets: the leader's Swap on Base Sepolia, the Reactive transaction on Lasna that
-# reacted to it, and the executor's callback on Base Sepolia.
+# Follows Wingman's loop on the testnets: the leader's trade on Base Sepolia (a buy's Swap, or the Transfer that moves
+# a held token out), the Reactive transaction on Lasna that reacted to it, and the executor's callback on Base Sepolia.
 #
-#   bash script/trace.sh <tx hash>  follow the leader's buy in that Base Sepolia transaction to its callback, timed
+#   bash script/trace.sh <tx hash>  follow the leader's trade in that Base Sepolia transaction to its callback, timed
 #   bash script/trace.sh --recent N the last N trades WingmanReactive sent a callback for, with their latency
-#   bash script/trace.sh --status   check what would stall the loop silently: subscription, wiring, fees, WETH
+#   bash script/trace.sh --status   check what would stall the loop silently: subscriptions, wiring, fees, WETH,
+#                                   and whether WingmanReactive tracks TOKEN's position (run step 07 only then)
 #
 # The origin transaction hash links the hops: WingmanReactive puts it in the callback payload, so it appears in the
 # system contract's CallbackRequest on Lasna, and the executor indexes it in CallbackHandled. A hop that has not
 # appeared yet is polled for up to TRACE_WAIT_SECONDS (default 180).
 #
-# Needs cast (Foundry) and jq, and .env with BASE_SEPOLIA_RPC_URL, LASNA_RPC_URL, REACTIVE and EXECUTOR. Variables
+# Needs cast (Foundry) and jq, and .env with BASE_SEPOLIA_RPC_URL, LASNA_RPC_URL, REACTIVE and EXECUTOR (TOKEN too for
+# its position in --status). Variables
 # already in the environment win over .env, and the first line for a name wins, the way forge reads .env.
 set -euo pipefail
 
@@ -29,7 +31,7 @@ BASESCAN=https://sepolia.basescan.org/tx/
 REACTSCAN=https://lasna.reactscan.net/tx/
 # IWingmanExecutor.Status, in order; the enum only grows at the end.
 STATUS_NAMES=(Bought Duplicate NotFactoryPool NotWethPool NotLaunched NotBuy LeaderTooSmall LeaderSold Holding
-  MaxPositions DailyCap NoFunds PriceDrift)
+  MaxPositions DailyCap NoFunds PriceDrift Exited NoPosition ExitSlippage)
 
 usage() {
   sed -n 's/^#   //p' "${BASH_SOURCE[0]}" >&2
@@ -78,25 +80,89 @@ report() { # name, ok|problem, detail
 }
 
 # Reads an address from a contract, lowercased; empty when the call fails (no contract there, or the wrong one).
-read_address() { # base|lasna, contract, signature
-  "$1" call "$2" "$3" 2> /dev/null | tr '[:upper:]' '[:lower:]' || true
+read_address() { # base|lasna, contract, signature, arguments...
+  "$1" call "$2" "$3" "${@:4}" 2> /dev/null | tr '[:upper:]' '[:lower:]' || true
+}
+
+# rnk_getFilters lists every subscription on Lasna (about 4 MB), so --status fetches it once into this file.
+FILTERS_FILE=""
+cleanup() { [ -z "$FILTERS_FILE" ] || rm -f "$FILTERS_FILE"; }
+trap cleanup EXIT
+
+# Whether WingmanReactive holds the subscription with exactly these criteria on Base Sepolia, and whether it is active:
+# active, inactive, absent, or unknown when rnk_getFilters could not be read. Each filter reads
+# {Uid, ChainId, Contract, Topics[4], Configs[{Contract, RvmId, Active}]}, with null for "any".
+filter_state() { # contract|null, topic0, topic1, topic2, topic3 (lowercase hex, or null)
+  jq -r --arg r "$(lower "$REACTIVE")" --arg c "$1" --arg t0 "$2" --arg t1 "$3" --arg t2 "$4" --arg t3 "$5" \
+    --argjson chain "$BASE_SEPOLIA_CHAIN_ID" '
+    def matches($want; $got): if $want == "null" then $got == null else ($got // "" | ascii_downcase) == $want end;
+    [.TopicFilters[]
+      | select(.ChainId == $chain and matches($c; .Contract) and matches($t0; .Topics[0])
+        and matches($t1; .Topics[1]) and matches($t2; .Topics[2]) and matches($t3; .Topics[3]))
+      | .Configs[]? | select((.Contract | ascii_downcase) == $r) | .Active]
+    | if length == 0 then "absent" elif all then "active" else "inactive" end' "$FILTERS_FILE" 2> /dev/null ||
+    echo unknown
+}
+
+subscription_report() { # name, filter_state arguments...
+  local name=$1
+  shift
+  case $(filter_state "$@") in
+    active) report "$name" ok "subscribed and active on Lasna" ;;
+    inactive) report "$name" problem "subscribed but inactive: WingmanReactive owes lREACT" ;;
+    absent) report "$name" problem "not registered (deployed moments ago, setExecutor not run, or REACTIVE is wrong)" ;;
+    *) report "$name" problem "could not read rnk_getFilters from $LASNA_RPC_URL" ;;
+  esac
+}
+
+# TOKEN's position: held by the executor, tracked by WingmanReactive, and its pool's Sync subscription active. Step 07
+# is followed only once all three hold; with no position (not bought yet, or already sold) there is nothing to follow.
+position_report() {
+  local tokens pool state
+  tokens=$(number "$(base call "$EXECUTOR" "positionOf(address)(uint256,uint256,uint256)" "$TOKEN" 2> /dev/null || true)")
+  if [ -z "$tokens" ]; then
+    report "Position in TOKEN" problem "cannot read positionOf(TOKEN) on the executor"
+    return 0
+  fi
+  if [ "$tokens" = 0 ]; then
+    report "Position in TOKEN" ok "none (not bought yet, or already exited)"
+    return 0
+  fi
+  pool=$(read_address lasna "$REACTIVE" "poolOf(address)(address)" "$TOKEN")
+  if [ -z "$pool" ] || [ "$pool" = 0x0000000000000000000000000000000000000000 ]; then
+    report "Position in TOKEN" problem \
+      "the executor holds $tokens but WingmanReactive has not seen PositionOpened yet: wait a few seconds before step 07"
+    return 0
+  fi
+  state=$(filter_state "$pool" "$SYNC" null null null)
+  case $state in
+    active) report "Position in TOKEN" ok "executor holds $tokens; WingmanReactive tracks pool $pool; Sync subscription active" ;;
+    absent) report "Position in TOKEN" problem "WingmanReactive tracks pool $pool, but its Sync subscription is not active yet" ;;
+    inactive) report "Position in TOKEN" problem "the Sync subscription on $pool is inactive: WingmanReactive owes lREACT" ;;
+    *) report "Position in TOKEN" problem "could not read rnk_getFilters from $LASNA_RPC_URL" ;;
+  esac
 }
 
 status_report() {
-  local reactive executor active set_executor sender balance debt owner max_trade weth_balance allowance
+  local reactive executor leader leader_topic set_executor sender balance debt owner max_trade weth_balance allowance
   reactive=$(lower "$REACTIVE")
   executor=$(lower "$EXECUTOR")
   echo "Status (REACTIVE $REACTIVE on Lasna, EXECUTOR $EXECUTOR on Base Sepolia)"
 
-  active=$(lasna rpc rnk_getFilters 2> /dev/null | jq -r --arg r "$reactive" '
-    [.TopicFilters[]?.Configs[]? | select((.Contract | ascii_downcase) == $r) | .Active]
-    | if length == 0 then "absent" elif all then "active" else "inactive" end' 2> /dev/null) || active=unknown
-  case $active in
-    active) report "Subscription" ok "registered and active on Lasna" ;;
-    inactive) report "Subscription" problem "registered but inactive: WingmanReactive owes lREACT" ;;
-    absent) report "Subscription" problem "not registered on Lasna (deployed moments ago, or REACTIVE is wrong)" ;;
-    *) report "Subscription" problem "could not read rnk_getFilters from $LASNA_RPC_URL" ;;
-  esac
+  # The four subscriptions every run needs, each checked on its own: one missing would let buys work and exits never
+  # happen, with nothing else to show it.
+  FILTERS_FILE=$(mktemp)
+  lasna rpc rnk_getFilters > "$FILTERS_FILE" 2> /dev/null || : > "$FILTERS_FILE"
+  leader=$(read_address lasna "$REACTIVE" "LEADER()(address)")
+  if [ -n "$leader" ]; then
+    leader_topic=$(lower "$(cast to-uint256 "$leader")")
+    subscription_report "Leader buys" null "$SWAP" null "$leader_topic" null
+    subscription_report "Leader exits" null "$TRANSFER" "$leader_topic" null null
+  else
+    report "Leader buys and exits" problem "cannot read LEADER() on Lasna: is REACTIVE right?"
+  fi
+  subscription_report "Positions opened" "$executor" "$POSITION_OPENED" null null null
+  subscription_report "Positions closed" "$executor" "$POSITION_CLOSED" null null null
 
   set_executor=$(read_address lasna "$REACTIVE" "executor()(address)")
   if [ "$set_executor" = "$executor" ]; then
@@ -135,7 +201,8 @@ status_report() {
   fi
 
   owner=$(read_address base "$EXECUTOR" "OWNER()(address)")
-  max_trade=$(number "$(base call "$EXECUTOR" "limits()(uint256,uint256,uint256,uint256,uint256)" 2> /dev/null || true)")
+  max_trade=$(number "$(base call "$EXECUTOR" "limits()(uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)" \
+    2> /dev/null || true)")
   if [ -z "$owner" ] || [ -z "$max_trade" ]; then
     report "Follower's WETH" problem "cannot read the executor's owner and limits"
   else
@@ -147,6 +214,8 @@ status_report() {
       report "Follower's WETH" problem "balance ${weth_balance:-?}, allowance ${allowance:-?}: both must be at least maxPerTrade $max_trade"
     fi
   fi
+
+  [ -z "${TOKEN:-}" ] || position_report
 
   [ "$PROBLEMS" -eq 0 ]
 }
@@ -230,10 +299,11 @@ trace_one() { # origin tx hash
   [ "$(jq -r .status <<< "$receipt")" = 0x1 ] || die "$tx reverted on Base Sepolia"
   origin_block=$(cast to-dec "$(jq -r .blockNumber <<< "$receipt")")
   origin_time=$(block_time base "$origin_block")
-  if ! jq -e --arg swap "$SWAP" 'any(.logs[]; .topics[0] == $swap)' <<< "$receipt" > /dev/null; then
-    echo "note: this transaction emitted no Swap, so there is no leader buy in it to copy"
+  if ! jq -e --arg swap "$SWAP" --arg transfer "$TRANSFER" \
+    'any(.logs[]; .topics[0] == $swap or .topics[0] == $transfer)' <<< "$receipt" > /dev/null; then
+    echo "note: this transaction emitted no Swap and no Transfer, so there is no leader trade in it to follow"
   fi
-  printf '%-12s %-13s block %-10s %s\n%-12s %s%s\n' "Leader buy" "Base Sepolia" "$origin_block" \
+  printf '%-12s %-13s block %-10s %s\n%-12s %s%s\n' "Leader trade" "Base Sepolia" "$origin_block" \
     "$(utc "$origin_time")" "" "$BASESCAN" "$tx"
 
   REQUEST="" CALLBACK="" NEXT_BASE_BLOCK=$origin_block
@@ -295,7 +365,7 @@ recent() { # n
     return 1
   }
 
-  printf '%-68s %-10s %-10s %s\n' "Leader buy (Base Sepolia)" "Reactive" "Callback" "Status"
+  printf '%-68s %-10s %-10s %s\n' "Leader trade (Base Sepolia)" "Reactive" "Callback" "Status"
   for item in "${items[@]:0:n}"; do
     read -r lasna_tx lasna_block origin <<< "$item"
     origin=$(lower "$origin")
@@ -321,7 +391,7 @@ recent() { # n
 
   if [ "${#latencies[@]}" -gt 0 ]; then
     mapfile -t latencies < <(printf '%s\n' "${latencies[@]}" | sort -n)
-    printf '\nLeader buy -> callback over %s trades: min %ss, median %ss, max %ss\n' "${#latencies[@]}" \
+    printf '\nLeader trade -> callback over %s trades: min %ss, median %ss, max %ss\n' "${#latencies[@]}" \
       "${latencies[0]}" "${latencies[$(((${#latencies[@]} - 1) / 2))]}" "${latencies[-1]}"
   fi
 }
@@ -330,6 +400,10 @@ for tool in cast jq; do command -v "$tool" > /dev/null || die "$tool is required
 CALLBACK_REQUEST=$(cast sig-event "CallbackRequest(uint256,address,address,uint8,bytes)")
 CALLBACK_HANDLED=$(cast sig-event "CallbackHandled(bytes32,bytes32,uint256,uint8)")
 SWAP=$(cast sig-event "Swap(address,uint256,uint256,uint256,uint256,address)")
+TRANSFER=$(cast sig-event "Transfer(address,address,uint256)")
+SYNC=$(cast sig-event "Sync(uint112,uint112)")
+POSITION_OPENED=$(cast sig-event "PositionOpened(address,address,uint256,uint256,uint112,uint112,uint256,uint256)")
+POSITION_CLOSED=$(cast sig-event "PositionClosed(address,address,uint256,uint256)")
 case "${1:-}" in
   --status)
     load_env

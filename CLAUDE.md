@@ -39,7 +39,7 @@ test/
   EndToEnd.t.sol           一次跑完整個迴圈（reactive-test-lib@omni）
   DemoMarket.t.sol         測試市場的單元測試
   UniswapV2Layout.t.sol    Swap / Sync 的 topic 寫死成主網值
-  mocks/WETH.sol           測試用的 WETH9 替身
+  mocks/                   測試用替身：WETH9、會回呼池子的重入代幣
 ```
 
 ## 常用指令

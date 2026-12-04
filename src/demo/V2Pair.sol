@@ -5,9 +5,9 @@ import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 import { IUniswapV2Pair } from "../interfaces/IUniswapV2.sol";
 
 /// @title V2Pair
-/// @notice Minimal Uniswap V2 pair: the same swap rule (x * y must not drop after a 0.3% input fee) and the same
-///         events in the same order (Sync, then Swap). Left out: LP shares (liquidity is added by transfer + sync),
-///         flash swaps (`data` is ignored) and the price oracle.
+/// @notice Minimal Uniswap V2 pair: the same swap rule (x * y must not drop after a 0.3% input fee), the same
+///         events in the same order (Sync, then Swap) and the same reentrancy lock. Left out: LP shares (liquidity
+///         is added by transfer + sync), flash swaps (`data` is ignored) and the price oracle.
 contract V2Pair is IUniswapV2Pair {
     address public immutable token0;
     address public immutable token1;
@@ -15,10 +15,20 @@ contract V2Pair is IUniswapV2Pair {
     uint112 private reserve0;
     uint112 private reserve1;
     uint32 private blockTimestampLast;
+    bool private transient locked;
 
+    error Locked();
     error InsufficientOutputAmount();
     /// @dev The swap would lower x * y after the input fee.
     error K();
+
+    /// @dev Uniswap V2's lock, kept in transient storage.
+    modifier lock() {
+        require(!locked, Locked());
+        locked = true;
+        _;
+        locked = false;
+    }
 
     constructor(address token0_, address token1_) {
         token0 = token0_;
@@ -30,7 +40,7 @@ contract V2Pair is IUniswapV2Pair {
     }
 
     /// @notice As in Uniswap V2: pays out first, then treats any balance above the reserves as input.
-    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata) external {
+    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata) external lock {
         require(amount0Out > 0 || amount1Out > 0, InsufficientOutputAmount());
         (uint112 _reserve0, uint112 _reserve1,) = getReserves();
 
@@ -50,7 +60,7 @@ contract V2Pair is IUniswapV2Pair {
     }
 
     /// @notice Sets the reserves to the current balances.
-    function sync() external {
+    function sync() external lock {
         _update(IERC20(token0).balanceOf(address(this)), IERC20(token1).balanceOf(address(this)));
     }
 

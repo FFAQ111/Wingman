@@ -9,6 +9,7 @@ import { MemeToken } from "../src/demo/MemeToken.sol";
 import { V2Factory } from "../src/demo/V2Factory.sol";
 import { V2Pair } from "../src/demo/V2Pair.sol";
 import { V2Router } from "../src/demo/V2Router.sol";
+import { ReentrantToken } from "./mocks/ReentrantToken.sol";
 import { WETH } from "./mocks/WETH.sol";
 
 /// @notice The testnet market that the leader trades on: MemeToken, Launchpad and a minimal Uniswap V2 clone.
@@ -153,6 +154,24 @@ contract DemoMarketTest is Test {
         pair.swap(0, 0, alice, "");
     }
 
+    /// @dev As in Uniswap V2: a token that calls back into the pair while being paid out cannot reenter it.
+    function test_pair_swapCannotBeReentered() public {
+        ReentrantToken reentrant = new ReentrantToken();
+        MemeToken other = new MemeToken("B", "B", 1e30);
+        IUniswapV2Pair pair = IUniswapV2Pair(factory.createPair(address(reentrant), address(other)));
+        reentrant.setPair(pair);
+        reentrant.mint(address(pair), 1000e18);
+        other.transfer(address(pair), 1000e18);
+        pair.sync();
+
+        other.transfer(address(pair), 10e18);
+        uint256 out = 1e18;
+        (uint256 amount0Out, uint256 amount1Out) =
+            pair.token0() == address(reentrant) ? (out, uint256(0)) : (uint256(0), out);
+        vm.expectRevert(V2Pair.Locked.selector);
+        pair.swap(amount0Out, amount1Out, alice, "");
+    }
+
     // ---------------------------------------------------------------- Launchpad
 
     function test_launch_putsWholeSupplyAndEthIntoPair() public {
@@ -172,6 +191,17 @@ contract DemoMarketTest is Test {
 
         assertTrue(launchpad.isLaunched(token));
         assertFalse(launchpad.isLaunched(address(lookalike)));
+    }
+
+    function test_launch_requiresMinEth() public {
+        uint256 minEth = launchpad.MIN_ETH();
+
+        hoax(market, minEth);
+        vm.expectRevert(Launchpad.BelowMinEth.selector);
+        launchpad.launch{ value: minEth - 1 }("Meme", "MEME");
+
+        (address token,) = _launch(minEth);
+        assertTrue(launchpad.isLaunched(token));
     }
 
     // ---------------------------------------------------------------- V2Router

@@ -10,10 +10,14 @@ import { MemeToken } from "./MemeToken.sol";
 ///         whitelisted launchpad reports in isLaunched, so it never buys a token whose code could block selling.
 contract Launchpad {
     uint256 public constant SUPPLY = 1_000_000_000e18;
+    /// @notice Smallest ETH a launch accepts, so no pair opens empty or with dust liquidity.
+    uint256 public constant MIN_ETH = 0.001 ether;
 
     IUniswapV2Factory public immutable factory;
     IWETH public immutable weth;
     mapping(address token => bool) public isLaunched;
+
+    error BelowMinEth();
 
     constructor(IUniswapV2Factory factory_, IWETH weth_) {
         factory = factory_;
@@ -27,6 +31,7 @@ contract Launchpad {
         payable
         returns (address token, address pair)
     {
+        require(msg.value >= MIN_ETH, BelowMinEth());
         token = address(new MemeToken(name, symbol, SUPPLY));
         pair = factory.createPair(token, address(weth));
         isLaunched[token] = true;

@@ -22,6 +22,8 @@ library DemoConfig {
     uint256 internal constant DAILY_CAP = 0.0004 ether;
     /// @dev Below every demo leader buy, so only smaller (or faked dust) buys are ignored.
     uint256 internal constant MIN_LEADER_WETH = 0.00003 ether;
+    /// @dev Enough for the demo's runs. Positions do not close until the exit step exists, so raise it with setLimits
+    ///      before more trial runs.
     uint256 internal constant MAX_POSITIONS = 3;
     /// @dev From test_demoNumbers_copyBuyIsBoughtWithRoomToSpare: the demo copy buy pays about 449 bps more per token
     ///      than the leader, and 1000 leaves 500+ bps for one more small trade landing first. A leader buy of 10% of

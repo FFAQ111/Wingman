@@ -144,6 +144,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - 取得測試幣、水龍頭的步驟寫在 README
 - 測試幣很少（2026-12-04 領完）：follower 約 0.002 ETH + 2 lREACT、market 0.005 ETH、leader 0.002 ETH，
   池子流動性和示範金額都要配合。Coinbase 水龍頭每次 0.0001 ETH、24 小時最多 0.1 ETH
+- 測試網重複試跑時，每次都用新發的幣：同一個幣已有倉位會被 Holding 擋下，而這一版的倉位不會關閉；
+  持倉滿了（MaxPositions）就用 setLimits 調高上限
 
 ## 安全規則
 - 私鑰存在 Foundry keystore，有三個帳號：follower、leader、market。你不讀、不印、不要求我貼出來。
@@ -166,7 +168,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [x] executor 買進
 - [ ] Reactive 訂閱 Swap、請求回調（回調 gasLimit 參考 test_demoNumbers 印出的 gas：測試裡約 22.5 萬，鏈上會再多一些）
 - [ ] EndToEnd 買進測試（含兩個 eventId 測試）
-- [ ] 部署前審查 executor 和 Reactive（Fable）
+- [ ] 部署前審查 executor 和 Reactive（Fable）。重點：WingmanExecutor._poolToken 的 assembly
+      （呼叫失敗、回傳不是剛好 32 bytes、位址的高位元不是 0）
 - [ ] 部署腳本和 trace，測試網跑通第一次「Swap → Reactive → 回調」
 
 12/6 前：

@@ -47,6 +47,10 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     event LimitsSet(Limits limits);
 
     error NotOwner();
+    /// @notice maxDriftBps above 10,000 (paying more than twice the leader's price) is refused.
+    error MaxDriftTooHigh();
+    /// @notice A zero maxPerTrade would size every copy buy at zero.
+    error ZeroMaxPerTrade();
 
     modifier onlyOwner() {
         _onlyOwner();
@@ -124,6 +128,8 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
     }
 
     function _setLimits(Limits memory limits_) private {
+        require(limits_.maxDriftBps <= BPS, MaxDriftTooHigh());
+        require(limits_.maxPerTrade > 0, ZeroMaxPerTrade());
         limits = limits_;
         emit LimitsSet(limits_);
     }

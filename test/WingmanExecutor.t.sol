@@ -282,14 +282,6 @@ contract WingmanExecutorTest is Test {
         assertEq(weth.balanceOf(follower), before);
     }
 
-    function test_zeroSizedBuy_skipsWithoutReverting() public {
-        WingmanExecutor.Limits memory limits = _testLimits();
-        limits.maxPerTrade = 0;
-        _setLimits(limits);
-        (address token,) = _launch(POOL_ETH);
-        _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.PriceDrift);
-    }
-
     /// @dev The demo's real numbers: the leader's buy has already lifted the price when ours lands. This test is where
     ///      DemoConfig.MAX_DRIFT_BPS comes from: it must clear the demo drift with 500 bps to spare, and a limit just
     ///      under the demo drift must reject the same buy.
@@ -342,6 +334,25 @@ contract WingmanExecutorTest is Test {
         _setLimits(limits);
         (,,,, uint256 maxPositions) = executor.limits();
         assertEq(maxPositions, 1);
+    }
+
+    function test_setLimits_rejectsDriftAbove100Percent() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.maxDriftBps = 10_001;
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.MaxDriftTooHigh.selector);
+        executor.setLimits(limits);
+        limits.maxDriftBps = 10_000; // exactly 100% is allowed
+        _setLimits(limits);
+    }
+
+    /// @dev A zero cap would size every copy buy at zero, so it is refused when set rather than skipped on every buy.
+    function test_setLimits_rejectsZeroMaxPerTrade() public {
+        WingmanExecutor.Limits memory limits = _testLimits();
+        limits.maxPerTrade = 0;
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.ZeroMaxPerTrade.selector);
+        executor.setLimits(limits);
     }
 
     // ---------------------------------------------------------------- fees

@@ -278,6 +278,17 @@ function closePosition(address token, uint256 minWethOut) external;  // onlyOwne
 - Transfer 用一個固定訂閱（CLAUDE.md 偵測規則），不隨持倉動態訂閱
 - 手動平倉不寫腳本
 
+## 寫計畫時多做的決定
+- 共用的賣出函式拆成 `_quoteSale`（view：池子、WETH 在哪邊、照現價能換多少）和 `_sell`（刪倉位、發 PositionClosed、轉幣、
+  swap 給 OWNER）；`onExit` 和 `closePosition` 只差在最少收到量從哪來、不達標時 return 還是 revert
+- `MAX_TAKE_PROFIT_BPS = 1_000_000`（止盈價最多是均價的 101 倍），在這個上限內算價格不會溢位
+- 錯誤名稱：`ExitSlippageTooHigh`、`StopLossTooHigh`、`TakeProfitOutOfRange`、`NothingToClose`、`BelowMinWethOut`；
+  router 的 `BelowMinOut`、`NotWeth`、`EthTransferFailed`
+- WingmanReactive 用「`reservesOf[pool]` 不是 0」判斷池子是否在追蹤中（V2 池子有過流動性後儲備量不會歸零）
+- 06、07 共用 `script/Rehearsal.sol`（狀態名稱、從 log 讀 CallbackHandled 的狀態）
+- 07 給 router 無上限授權（router 只從呼叫者身上拉幣），被錯的帳號執行時會報「付款人不是 LEADER」
+- trace.sh 的提示改成「這筆交易既沒有 Swap 也沒有 Transfer」才印
+
 ## 留給實作
 命名細節、NatSpec、測試輔助合約（在 Base Sepolia 發 Transfer、PositionOpened、PositionClosed 的替身）；
 setLimits 的確切上限；量出 onExit 回調和每條 react() 路徑的 gas；06 和 07 共用狀態名稱的方式；CLAUDE.md 的更新

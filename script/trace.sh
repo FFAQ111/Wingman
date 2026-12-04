@@ -20,9 +20,10 @@ BASE_SEPOLIA_CHAIN_ID=84532
 SYSTEM=0x8888888888888888888888888888888888888888 # Reactive system contract on Lasna
 PROXY=0x476F44b11F5C942c58f4c8E3d0300E5710743585  # Reactive callback proxy on Base Sepolia
 WETH=0x4200000000000000000000000000000000000006   # WETH9 predeploy on Base Sepolia
-# eth_getLogs block ranges the public RPCs accept: sepolia.base.org at most 200, lasna-rpc.rnk.dev at most 50,000.
+# eth_getLogs block ranges the public RPCs accept. sepolia.base.org: at most 200. lasna-rpc.rnk.dev: its nodes differ
+# (50,000 passed and 30,000 was the stated maximum on the same day), so a window well below both.
 BASE_LOG_RANGE=200
-LASNA_LOG_RANGE=50000
+LASNA_LOG_RANGE=10000
 BASESCAN=https://sepolia.basescan.org/tx/
 REACTSCAN=https://lasna.reactscan.net/tx/
 # IWingmanExecutor.Status, in order; the enum only grows at the end.
@@ -154,16 +155,24 @@ utc() { date -u -d "@$1" '+%Y-%m-%d %H:%M:%S UTC'; }
 
 # eth_getLogs as a JSON array, retried: a load-balanced public RPC can refuse a range that ends at a head one of its
 # nodes has not reached yet.
+LAST_LOGS_ERROR=""
 get_logs() { # base|lasna, cast logs arguments...
-  local chain=$1 out _
+  local chain=$1 out _ error
   shift
   for _ in 1 2 3; do
-    if out=$("$chain" logs --json "$@" 2> /dev/null) && jq -e 'type == "array"' <<< "$out" > /dev/null 2>&1; then
+    out=$("$chain" logs --json "$@" 2> /dev/null) || true
+    if jq -e 'type == "array"' <<< "$out" > /dev/null 2>&1; then
       printf '%s' "$out"
       return 0
     fi
     sleep 2
   done
+  # A failed query would otherwise look like "not found yet"; say why, once per distinct error.
+  error=$(jq -r '.errors[0].message // empty' <<< "$out" 2> /dev/null | cut -c1-200) || true
+  if [ "$error" != "$LAST_LOGS_ERROR" ]; then
+    echo "trace.sh: eth_getLogs on $chain failed: ${error:-no answer}" >&2
+    LAST_LOGS_ERROR=$error
+  fi
   return 1
 }
 

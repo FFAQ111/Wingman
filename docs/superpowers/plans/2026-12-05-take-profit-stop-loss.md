@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-05-take-profit-stop-loss-design.md`
 
+**執行方式（使用者定的）：** Native，Task 1～10 連續做。Task 7 做完就交出 Fable 的審查指示（範圍：executor 的 `onExit`、WingmanReactive 的觸發邏輯、跟賣的 E 和重試、Task 6 的止損視窗），審查和 Task 8～10 同時進行；Task 11 的 Step 1～3 可以先做，Step 4（部署）等審查結果回來、該改的改完才開始。Task 11 盡量在台灣時間 20:00 前開始；Basescan 驗證卡住就先跳過，放到 README 之後補。
+
 ## Global Constraints
 
 - `pragma solidity 0.8.29;`；import 寫成 `import { X } from "...";`；每次 commit 前跑 `forge fmt`；`forge lint` 維持沒有輸出（關掉某條 lint 時用 `// forge-lint: disable-next-line(<rule>)` 並寫明為什麼安全）
@@ -276,16 +278,17 @@ function test_stopLoss_shallowHoldThenDeepDump_needsTheDumpToStand() public {
 - `test_stopLoss_realCrash_followsAfterAWindow`：`_syncAt(300)`（請求的基準 1000）→ +5 `_syncAt(310)` → +12 `_syncAt(300)` → +21 `_syncAt(290)` → 請求的基準是 310
 - `test_stopLoss_backAboveTheLine_startsOver`：`_syncAt(690)`（基準 1000）→ +5 `_syncAt(800)` → +30 `_syncAt(690)` → 請求的基準是 800
 - 既有的 `test_syncAtTheStopLossLine_requestsStopLossFromThePriceBefore`（慢慢跌破）不改，照樣要過
+- `test_stopLoss_windowRollsWhileTheStopLossCoolsDown`（使用者審計畫時補的）：視窗要在每一筆 Sync 都檢查，不能只在送請求時才換。順序（+N 是離開倉的秒數）：0 `_syncAt(690)`、`_syncAt(1000)`（白觸發）→ +10 `_syncAt(300)` → +20 `_syncAt(310)`：請求的基準 1000，冷卻到 +40 → +30 `_syncAt(300)`：視窗在這裡換（基準變 310），不請求 → +35 `_syncAt(400)` → +40 `_syncAt(290)`：請求的基準是 310（只在送請求時才換視窗的寫法會給 400）
 - `test_reopenedPosition_startsWithoutOldState` 多斷言：再開倉後視窗開始時間、止損基準、視窗最高價都是 0
 - [ ] **Step 2: 跑測試確認失敗**
   Run: `forge test --match-contract WingmanReactiveTest --match-test stopLoss`
-  Expected: whiteTrigger、shallowHold、buyInside、realCrash 四個失敗（基準還是前一筆）；backAboveTheLine 本來就會過，它守的是「回到線上要清掉視窗」
-- [ ] **Step 3: 實作**：`_onSync` 在比價前更新止損基準；StopLoss 用 `stopLossBench`。NatSpec 寫一句為什麼：止損要賣在某個低價，那個價格得在線下撐滿一個視窗
+  Expected: whiteTrigger、shallowHold、buyInside、realCrash、windowRolls 五個失敗（基準還是前一筆）；backAboveTheLine 本來就會過，它守的是「回到線上要清掉視窗」
+- [ ] **Step 3: 實作**：`_onSync` 在比價和冷卻判斷之前更新止損基準（每一筆 Sync 都更新，不管會不會送請求）；StopLoss 用 `stopLossBench`。NatSpec 寫一句為什麼：止損要賣在某個低價，那個價格得在線下撐滿一個視窗
 - [ ] **Step 4: 跑全部測試**
   Run: `forge test`
   Expected: 全部通過、2 skipped
 - [ ] **Step 5: fmt、lint、commit** `feat: hold the stop-loss floor at a price that stood for a window`
-- [ ] **Step 6: 退路檢查點**（spec「已決定」的退路）：這個 task 的測試過不了、或時間不夠，就不 commit（已 commit 就 `git revert`），Task 10 在已知限制寫上「先白觸發一次、冷卻結束前深砸，可以繞過止損的下限」，並告訴使用者。前面的 task 和 Task 7 都不依賴它
+- [ ] **Step 6: 退路檢查點**（spec「已決定」的退路）：這個 task 的測試過不了、或時間不夠，就不 commit（已 commit 就 `git revert`），Task 10 在已知限制寫上「先白觸發一次、冷卻結束前深砸，可以繞過止損的下限」；設計文件的「做法」「已決定」「已知限制」裡講視窗的地方一併標成「沒做（退路）」，README 之後照它寫；並告訴使用者。前面的 task 和 Task 7 都不依賴它
 
 ### Task 7: EndToEnd：止盈、止損、跟賣重試、停止跟單
 
@@ -313,6 +316,7 @@ function test_stopLoss_shallowHoldThenDeepDump_needsTheDumpToStand() public {
   Run: `forge test --match-contract EndToEndTest`
   Expected: 全部通過。有失敗就先找原因再改（不是測試寫錯就是前面的 task 有漏洞）
 - [ ] **Step 3: 跑全部測試、fmt、lint、commit** `test: follow take profit, stop loss and a retried leader exit through the loop`
+- [ ] **Step 4: 交出 Fable 的審查指示**（`.superpowers/sdd/2026-12-05-take-profit-stop-loss/review-brief.md`，貼給使用者轉交）：範圍是 `onExit`（依 kind 的判斷、下限、TriggerNotMet）、WingmanReactive 的 `_onSync`／`_onTransfer`（止盈止損觸發、冷卻、E 和重試、止損視窗）、owner 函式；附 spec 和這份計畫的路徑、commit 範圍、要特別看的問題（同一組儲備量兩邊判斷是否一致、方向、eventId 重複、冷卻和視窗的時間、錢只去 owner）；Fable 只讀、只列問題，跑測試用自己的 `--out`、`--cache-path`
 
 ### Task 8: 腳本：07 用 E、新增 08、部署腳本測試
 
@@ -375,8 +379,8 @@ function test_stopLoss_shallowHoldThenDeepDump_needsTheDumpToStand() public {
 - [ ] **Step 1: 查餘額**（我跑）：follower、leader、market 的 ETH；follower 和舊 WingmanReactive 的 lREACT；舊 executor 的 ETH；follower 給舊 executor 的 WETH 授權。對照 spec「測試網」的資金
 - [ ] **Step 2: 舊部署收尾**（使用者跑，指令我列出並說明作用）：撤銷舊 executor 的 WETH 授權、`withdrawEth` 領回舊 executor 的 ETH、`withdraw` 提光舊 WingmanReactive 的 lREACT。我用唯讀的 cast 確認三件事都做到
 - [ ] **Step 3: 使用者把 `ETHERSCAN_API_KEY` 放進 .env**（我不讀）
-- [ ] **Step 4: 部署**：每一步我先跑不廣播的模擬（`--sender`），使用者再加 `--account <帳號> --broadcast` 執行並把新地址寫進 .env：02（follower，lasna）→ 03（follower，base_sepolia，加 `--verify`；Etherscan 拒絕就改用 `--verifier blockscout --verifier-url https://base-sepolia.blockscout.com/api/`）→ 04（follower，lasna）→ 我跑 `bash script/trace.sh --status`，四個訂閱、Following、接線、手續費、WETH 都 OK
+- [ ] **Step 4: 部署**（Fable 的審查結果回來、該改的改完之後才開始）：每一步我先跑不廣播的模擬（`--sender`），使用者再加 `--account <帳號> --broadcast` 執行並把新地址寫進 .env：02（follower，lasna）→ 03（follower，base_sepolia，加 `--verify`；Etherscan 拒絕就改用 `--verifier blockscout --verifier-url https://base-sepolia.blockscout.com/api/`）→ 04（follower，lasna）→ 我跑 `bash script/trace.sh --status`，四個訂閱、Following、接線、手續費、WETH 都 OK
 - [ ] **Step 5: 止盈那一輪**：05（market）→ 06（leader）→ `trace.sh <06>` 看到 Bought → `--status` 看到 TOKEN 在追蹤、Sync 訂閱生效 → 08（market）→ `trace.sh <08>` 看到 Exited
 - [ ] **Step 6: 跟賣那一輪**：05 → 06 → `trace.sh <06>` → `--status` → 07（leader）→ `trace.sh <07>` 看到 Exited
-- [ ] **Step 7: 驗證市場合約**（使用者跑 `forge verify-contract`；V2Factory 沒有建構子參數，Launchpad、V2Router 是 `(factory, weth)`）
+- [ ] **Step 7: 驗證市場合約**（使用者跑 `forge verify-contract`；V2Factory 沒有建構子參數，Launchpad、V2Router 是 `(factory, weth)`）。卡住就先跳過，README 之後再補
 - [ ] **Step 8: 記錄**：合約地址、三條流程每一跳的交易雜湊和時間、實收費用寫進 spec 新的「實測結果」一節；CLAUDE.md 勾掉止盈止損那一項；commit `docs: record the testnet run of take profit and the redeploy`；告訴使用者可以 /clear

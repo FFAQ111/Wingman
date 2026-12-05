@@ -665,7 +665,7 @@ async function start() {
   document.body.dataset.ready = '1'; // for the video's screenshots
   every(2000, fast);
   every(10000, slow);
-  every(30000, readFilters);
+  every(120000, readFilters); // rnk_getFilters is about 4.6 MB: go easy on the public node
 }
 start();
 </script>

@@ -127,12 +127,11 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   - 持倉期間池子的每筆交易（Sync）、leader 的每筆轉出（任何代幣）都觸發一次 react()，都要付 lREACT；
     任何人都能呼叫被追蹤池子的 sync()，讓 WingmanReactive 每次多付一筆
   - 出場在容許滑價內會被夾：leader 的 Transfer 是公開訊號，回調要幾秒才到，有人可以先砸盤（不超過容許範圍）、
-    讓我們照樣賣出、再買回。每個倉位最多被夾走約 exitSlippageBps 減去 leader 自己砸出的價差（demo：20% − 4.8%）
+    讓我們照樣賣出、再買回。每個倉位最多被夾走約 exitSlippageBps 減去 leader 自己砸出的價差（demo：20% − 4.8%）。
+    Base 沒有公開的交易池也擋不了：攻擊者看的是已經上鏈的 Transfer，不必看到我們的交易
   - 出場基準可能是舊的：從跟買到 Sync 訂閱生效之間、或 WingmanReactive 欠費暫停期間的 Sync 都收不到。
     空窗內價格上漲，基準偏低，可被夾的空間更大；下跌超過 exitSlippageBps，每次出場都回 ExitSlippage，要手動平倉。
     07 的預演用池子現在的儲備量當基準，`trace.sh --status` 會比對兩者
-  - 換不到 WETH 的倉位關不掉：池子的 WETH 被抽乾（主網可以直接撤流動性）、整個倉位換不到 1 wei 時，onExit 和
-    closePosition 都賣不掉，倉位永遠占一個名額，WingmanReactive 也繼續為那個池子的 Sync 付 lREACT
   - WingmanReactive 漏掉 PositionClosed（例如當時欠費）時追蹤清不掉：leader 之後轉出那個幣都多一筆回調費
     （NoPosition），Sync 也繼續扣 lREACT
 
@@ -146,6 +145,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   止盈止損）用 Reactive 記的儲備量算出的量 ×（1 − exitSlippageBps），基準量是 0 或不到最少收到量就不賣、
   回 ExitSlippage、倉位留著
 - owner 用 closePosition(token, minWethOut) 手動平倉，所得只轉回 owner：自動出場被擋時的退路（回調不會自己重試）
+- 池子換不到 WETH 時，owner 用 withdrawPosition(token) 把整個倉位的代幣不賣、直接轉回 owner。兩種手動平倉都發
+  PositionClosed，WingmanReactive 照常停止追蹤、取消 Sync 訂閱
 - swap 的 data 參數傳空值
 
 ## Reactive Omni 寫法
@@ -184,7 +185,8 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
   沒關的仍占名額，持倉滿了（MaxPositions）就用 setLimits 調高上限
 - 重新部署時，舊的 WingmanReactive 只要還有 lREACT 就會繼續回調舊 executor：先撤銷舊 executor 的 WETH 授權
   （不然 leader 的下一筆買單會讓舊 executor 動用 WETH），再用 withdrawEth 領回舊 executor 的 ETH、用 withdraw
-  提光舊 WingmanReactive 的 lREACT（讓它停擺）。新版 executor 的倉位可以先用 closePosition 賣掉；12/4 那一版
+  提光舊 WingmanReactive 的 lREACT（讓它停擺）。新版 executor 的倉位可以先用 closePosition 賣掉，賣不掉時用
+  withdrawPosition 領回代幣（12/5 之後部署的版本才有）；12/4 那一版
   沒有這個函式，裡面的代幣拿不出來（都是 demo 幣，不處理）
 
 ## 安全規則
@@ -220,15 +222,16 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [x] leader 轉出 → 全部出場（同時給 V2Router 加 sell(token, minOut)、buy 加 minOut、IWETH 補 withdraw，附測試；
       demo 的 leader 賣出和砸盤要用）
 - [ ] 止盈止損（Sync 追蹤和欄位已在 leader 出場那一項做好；剩下比價觸發、冷卻時間、executor 抵達時的現價複查、
-      WingmanReactive 加 WETH 地址；要重新部署）。順便加兩個 owner 函式（leader 出場審查的第 3、4 項）：
-      executor 放棄換不到 WETH 的倉位（刪倉位、發 wethOut 為 0 的 PositionClosed），WingmanReactive 清除某個幣的追蹤
-      並取消 Sync 訂閱（漏掉 PositionClosed 時用；可和下面「取消訂閱停止跟單」一起做）
+      WingmanReactive 加 WETH 地址；要重新部署）。順便加 WingmanReactive 的 owner 函式（leader 出場審查第 4 項）：
+      清除某個幣的追蹤並取消 Sync 訂閱（漏掉 PositionClosed 時用；可和下面「取消訂閱停止跟單」一起做）。
+      第 3 項（換不到 WETH 的倉位）已由 executor 的 withdrawPosition 解決
 - [ ] README、架構圖、demo 影片（Fable）。README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值
       （比照 maxDriftBps）；影片主動講一句：跟著 leader 進出一趟約虧 5.4%，是淺池子的手續費和價差造成的；
       止盈做完後，影片主打「價格上漲後自動止盈」
 
 待決定：
-- 出場基準改用 leader 賣出後那筆 Sync、配較緊的滑價，縮小被夾的空間（第一版寫進已知限制）
+- 出場基準改用 leader 賣出那筆交易裡的 Sync、配較緊的滑價：縮小被夾的空間，leader 大量倒貨時自動出場也不會被擋
+  （第一版寫進已知限制）。交件前審查建議改用回調當下的池子儲備量，不採用：同一筆交易算出的下限一定滿足，等於沒有保護
 - Reactive 訂閱工廠的 PairCreated、只認登記過的池子，擋掉假事件的回調費（第一版不做；demo 的 V2Factory 目前沒發 PairCreated，要補）
 - 加一個 owner 可呼叫的取消訂閱，當作正式的停止跟單方式（做止盈止損時決定；目前只能提光 WingmanReactive 的
   lREACT，讓它欠費停擺）

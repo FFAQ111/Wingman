@@ -334,6 +334,21 @@ Sync 訂閱已沒有 WingmanReactive 的 config（取消訂閱生效）。follow
 小問題：trace 一筆交易只顯示第一個回調（寫進說明，手上沒有一筆觸發兩個回調的鏈上資料可驗證）；trace.sh 的註解、
 CLAUDE.md 的 IWETH 說明已改；CLAUDE.md 的進度等測試網跑通才勾。
 
+## 交件前的審查（2026-12-05）
+針對完成報告的第 5、7 項（基準過時要手動平倉、owner 函式延到止盈止損）提了兩個建議，決定如下：
+1. owner 的逃生口。`closePosition(token, minWethOut)` 在這一項已經做好，測試網的 executor 也有（bytecode 裡查得到
+   selector）。審查以為它延到了止盈止損，是完成報告第 7 項寫得不清楚：延後的是「放棄換不到 WETH 的倉位」和
+   「WingmanReactive 清除追蹤」。照建議加 `withdrawPosition(token)`：不賣，把整個倉位的代幣轉給 owner，一樣發
+   PositionClosed（wethOut 為 0），WingmanReactive 照常停止追蹤。它取代原本計畫的「放棄倉位」（代幣不必留在 executor），
+   解掉 Fable 審查第 3 項。所有平倉都經過 `_close`（刪倉位、減持倉數、發 PositionClosed），以後的出場方式不會漏發
+2. 建議自動出場改用回調當下的池子儲備量算最少收到量：不採用。executor 在同一筆交易裡用同一組儲備量算出 wethOut 並成交，
+   wethOut 乘 (1 − exitSlippageBps) 當下限一定滿足，等於沒有保護。看到 leader 的 Transfer 的人可以在回調到達前先砸盤、
+   讓我們照樣賣出、再買回，砸多深都行。Base 沒有公開的交易池也擋不了：攻擊者看的是已經上鏈的 Transfer，回調約 2 秒後才到，
+   他不必看到我們的交易。審查擔心「最需要出場時出不去」，實際的成因是 leader 自己砸出的價差，加上這 2 秒內別人的交易，
+   超過 exitSlippageBps；並不是基準過時，因為持倉期間 WingmanReactive 收得到每一筆 Sync，基準就是 leader 賣出前一刻的
+   儲備量。被擋時倉位還在，owner 可以用 closePosition 自訂下限賣掉。根本的解法是待決定的「改用 leader 賣出那筆交易裡的
+   Sync 當基準」：leader 的砸盤不再算進容許範圍，基準也沒人操縱得了（同一筆交易裡插不進別人的交易）
+
 ## 給 README 和影片（之後那一項用）
 - README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值（比照 maxDriftBps）
 - 影片主動講一句：跟著 leader 進出一趟約虧 5.4%，是淺池子的手續費和價差造成的。止盈做完後，影片主打「價格上漲後自動止盈」

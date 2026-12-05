@@ -19,6 +19,8 @@ Built for the Reactive Omni Buildathon, track 2 "Set It and Forget It". Live on 
 
 **Demo video:** [youtu.be/DZpvPU9mvhc](https://youtu.be/DZpvPU9mvhc) (2:46, a live run on testnet)
 
+**Live monitor:** [wingman-ffaq-111-s-projects.vercel.app](https://wingman-ffaq-111-s-projects.vercel.app) (read-only, reads both testnets from your browser)
+
 ## Contents
 
 - [How it works](#how-it-works)
@@ -243,7 +245,7 @@ the loop running (fees on both chains, how many copy buys the limits still allow
 python3 -m http.server 8000 -d web    # then open http://localhost:8000
 ```
 
-`?reactive=0x...&executor=0x...` points it at your own deployment.
+It is also hosted at https://wingman-ffaq-111-s-projects.vercel.app. `?reactive=0x...&executor=0x...` points it at your own deployment.
 
 ![The monitor page, reading the 12/5 run](docs/monitor.png)
 

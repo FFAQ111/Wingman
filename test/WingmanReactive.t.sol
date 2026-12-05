@@ -12,6 +12,7 @@ import { CallbackResult, FeeMode, ReactiveTest } from "reactive-test-lib/Reactiv
 import { OmniConstants } from "reactive-test-lib/OmniConstants.sol";
 import { Config } from "../script/Config.sol";
 import { WingmanReactive } from "../src/WingmanReactive.sol";
+import { PoolPrice } from "../src/libraries/PoolPrice.sol";
 import { IUniswapV2Pair } from "../src/interfaces/IUniswapV2.sol";
 import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
 import { RecordingExecutor } from "./mocks/RecordingExecutor.sol";
@@ -26,6 +27,12 @@ contract WingmanReactiveTest is ReactiveTest {
     /// @dev Neutral amounts: on the Reactive side nothing says which of the pool's tokens is WETH.
     uint256 internal constant IN = 0.00005 ether;
     uint256 internal constant OUT = 1_000e18;
+    /// @dev WingmanReactive only compares WETH's address with the token's: the lowest address makes WETH token0 of
+    ///      every pool here, and the highest makes it token1.
+    address internal constant WETH_FIRST = address(1);
+    address internal constant WETH_LAST = address(type(uint160).max);
+    /// @dev The token side of the pools in the price tests; with WETH first, _reserves(1000) is a price of 1e-9.
+    uint256 internal constant TOKENS = 1e27;
 
     address internal follower = makeAddr("follower");
     address internal leader = makeAddr("leader");
@@ -54,7 +61,7 @@ contract WingmanReactiveTest is ReactiveTest {
         _registerContract(Config.BASE_SEPOLIA_CHAIN_ID, address(otherToken));
 
         _switchToChain(Config.LASNA_CHAIN_ID);
-        reactive = _deployReactive(leader);
+        reactive = _deployReactive(leader, WETH_FIRST);
         vm.prank(follower);
         reactive.setExecutor(address(executor));
     }
@@ -76,12 +83,18 @@ contract WingmanReactiveTest is ReactiveTest {
                 )
             )
         );
-        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader, WETH_FIRST);
     }
 
     function test_constructor_refusesZeroLeader() public {
         vm.expectRevert(WingmanReactive.ZeroAddress.selector);
-        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, address(0));
+        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, address(0), WETH_FIRST);
+    }
+
+    /// Without WETH's address the pool's price cannot be told from its inverse.
+    function test_constructor_refusesZeroWeth() public {
+        vm.expectRevert(WingmanReactive.ZeroAddress.selector);
+        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader, address(0));
     }
 
     function test_leaderBuy_requestsCallbackToExecutor() public {
@@ -151,7 +164,7 @@ contract WingmanReactiveTest is ReactiveTest {
     /// test-lib silently drops callbacks to unregistered recipients such as address(0), so this counts requests.
     function test_noExecutorYet_requestsNothing() public {
         address otherLeader = makeAddr("other leader");
-        WingmanReactive fresh = _deployReactive(otherLeader);
+        WingmanReactive fresh = _deployReactive(otherLeader, WETH_FIRST);
         _swap(pool, IN, 0, 0, OUT, otherLeader);
         _react(FeeMode.Subsidized);
         assertEq(_callbackRequests(), 0, "no request before the executor is set");
@@ -234,12 +247,16 @@ contract WingmanReactiveTest is ReactiveTest {
             )
         );
         uint256 exit = _reactGas(_transferRecord(address(token), leader, makeAddr("buyer"), abi.encode(uint256(1))));
+        _open(address(otherToken), address(otherPool), 5e17, 9e26, PoolPrice.spot(6e17, 9e26), 0);
+        uint256 takeProfit = _reactGas(_syncRecord(address(otherPool), 6e17, 9e26));
         console2.log("react() gas, copy-buy request:", copyBuy);
         console2.log("react() gas, PositionOpened:", opened);
         console2.log("react() gas, exit request:", exit);
+        console2.log("react() gas, take-profit request:", takeProfit);
         assertLt(copyBuy, 300_000, "react() gets at most 900,000 gas");
         assertLt(opened, 300_000);
         assertLt(exit, 300_000);
+        assertLt(takeProfit, 300_000);
     }
 
     // ---------------------------------------------------------------- following the leader out
@@ -259,11 +276,11 @@ contract WingmanReactiveTest is ReactiveTest {
                 )
             )
         );
-        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+        new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader, WETH_FIRST);
     }
 
     function test_setExecutor_subscribesToTheExecutorsPositionEvents() public {
-        WingmanReactive fresh = _deployReactive(makeAddr("other leader"));
+        WingmanReactive fresh = _deployReactive(makeAddr("other leader"), WETH_FIRST);
         vm.expectCall(
             Config.SYSTEM_CONTRACT,
             abi.encodeCall(
@@ -411,10 +428,121 @@ contract WingmanReactiveTest is ReactiveTest {
         assertEq(reserve1, 8e26);
     }
 
+    // ---------------------------------------------------------------- take profit and stop loss
+
+    function test_positionOpened_recordsTheExitPrices() public {
+        _open(address(token), address(pool), 5e17, 9e26, 123, 45);
+        WingmanReactive.Tracked memory tracked = _tracked(address(pool));
+        assertEq(tracked.token, address(token));
+        assertEq(tracked.takeProfitPrice, 123);
+        assertEq(tracked.stopLossPrice, 45);
+        assertEq(tracked.takeProfitAt, 0, "nothing requested yet");
+        assertEq(tracked.stopLossAt, 0);
+    }
+
+    /// A price exactly at the line has reached it, as on the executor's side (PoolPrice.atOrAbove). The exit carries
+    /// the Sync that set it off as its benchmark.
+    function test_syncAtTheTakeProfitLine_requestsTakeProfitWithThatSync() public {
+        _openAt(1000, _line(1500), _line(700));
+        _syncAt(1499);
+        assertEq(executor.exitCalls(), 0, "just under the line");
+        IReactive.LogRecord memory log = _syncAt(1500);
+        assertEq(executor.exitCalls(), 1, "at the line");
+        _assertLastExit(log, 1500, IWingmanExecutor.ExitKind.TakeProfit);
+    }
+
+    /// The stop loss's floor starts from the price before the line was crossed, not from the Sync that crossed it.
+    function test_syncAtTheStopLossLine_requestsStopLossFromThePriceBefore() public {
+        _openAt(1000, _line(1500), _line(700));
+        _syncAt(720);
+        assertEq(executor.exitCalls(), 0, "above the line");
+        IReactive.LogRecord memory log = _syncAt(700);
+        assertEq(executor.exitCalls(), 1, "at the line");
+        _assertLastExit(log, 720, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// One request per cooldown: the next Syncs over the line wait until COOLDOWN has passed since the request.
+    function test_takeProfit_waitsOutItsCooldown() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = block.timestamp;
+        _syncAt(1600);
+        assertEq(executor.exitCalls(), 1);
+        vm.warp(start + 19);
+        _syncAt(1610);
+        assertEq(executor.exitCalls(), 1, "still cooling down");
+        vm.warp(start + 20);
+        IReactive.LogRecord memory log = _syncAt(1620);
+        assertEq(executor.exitCalls(), 2, "cooled down");
+        _assertLastExit(log, 1620, IWingmanExecutor.ExitKind.TakeProfit);
+    }
+
+    /// A take profit that came to nothing (the pump faded) must not hold back the stop loss of a crash after it.
+    function test_stopLoss_hasItsOwnCooldown() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = block.timestamp;
+        _syncAt(1600);
+        vm.warp(start + 5);
+        IReactive.LogRecord memory log = _syncAt(500);
+        assertEq(executor.exitCalls(), 2, "the stop loss is requested during the take profit's cooldown");
+        _assertLastExit(log, 1600, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// With WETH as token1 the pool reports (token, WETH). Read the wrong way round, 1.4e18 WETH against 1e27 tokens
+    /// is an enormous price and would set the take profit off.
+    function test_takeProfit_withWethAsToken1() public {
+        WingmanReactive wethLast = _deployReactive(leader, WETH_LAST);
+        vm.prank(follower);
+        wethLast.setExecutor(address(executor));
+        vm.prank(Config.SYSTEM_CONTRACT);
+        wethLast.react(
+            _positionRecord(
+                IWingmanExecutor.PositionOpened.selector,
+                address(token),
+                address(pool),
+                _openedData(uint112(TOKENS), 1e18, PoolPrice.spot(1.5e18, TOKENS), 0)
+            )
+        );
+        _react(FeeMode.Subsidized); // the Sync subscription takes effect
+
+        _emitSync(pool, uint112(TOKENS), 1.4e18);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 0, "under the line");
+        _emitSync(pool, uint112(TOKENS), 1.5e18);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 1, "at the line");
+        IWingmanExecutor.Exit memory exit = executor.lastExit();
+        assertEq(uint256(exit.kind), uint256(IWingmanExecutor.ExitKind.TakeProfit));
+        assertEq(exit.reserve0, TOKENS, "the benchmark in the pool's order");
+        assertEq(exit.reserve1, 1.5e18);
+    }
+
+    /// A Sync the network delivers before the unsubscription takes effect finds no tracked position, even at the
+    /// take-profit line the position had.
+    function test_positionClosed_lateSyncRequestsNothing() public {
+        _open(address(token), address(pool), 5e17, 9e26, PoolPrice.spot(6e17, 8e26), 0);
+        _close(address(token), address(pool));
+        assertEq(_tracked(address(pool)).token, address(0), "no longer tracked");
+
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.prank(Config.SYSTEM_CONTRACT);
+        reactive.react(_syncRecord(address(pool), 6e17, 8e26));
+    }
+
+    /// A real V2 pool never empties a side, but a Sync that did must not revert react() or price anything: with
+    /// lines every computed price would reach, nothing is requested.
+    function test_syncWithAZeroReserve_doesNotRevert() public {
+        _open(address(token), address(pool), 5e17, 9e26, 0, type(uint256).max);
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.startPrank(Config.SYSTEM_CONTRACT);
+        reactive.react(_syncRecord(address(pool), 0, 9e26));
+        reactive.react(_syncRecord(address(pool), 5e17, 0));
+        vm.stopPrank();
+    }
+
     // ---------------------------------------------------------------- owner
 
     function test_setExecutor_onlyOwner_nonZero_onlyOnce() public {
-        WingmanReactive fresh = _deployReactive(makeAddr("other leader"));
+        WingmanReactive fresh = _deployReactive(makeAddr("other leader"), WETH_FIRST);
         address stranger = makeAddr("stranger");
         address another = makeAddr("another executor");
 
@@ -441,7 +569,7 @@ contract WingmanReactiveTest is ReactiveTest {
 
     function test_withdraw_onlyOwner_onlyToOwner() public {
         hoax(follower, 1 ether);
-        WingmanReactive funded = new WingmanReactive{ value: 1 ether }(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+        WingmanReactive funded = new WingmanReactive{ value: 1 ether }(Config.BASE_SEPOLIA_CHAIN_ID, leader, WETH_FIRST);
         assertEq(address(funded).balance, 1 ether, "funded at deployment");
         address stranger = makeAddr("stranger");
 
@@ -484,9 +612,9 @@ contract WingmanReactiveTest is ReactiveTest {
 
     /// @dev Deployed by the follower and registered on Lasna: test-lib ignores the subscriptions of a reactive
     ///      contract it does not know.
-    function _deployReactive(address leader_) internal returns (WingmanReactive deployed) {
+    function _deployReactive(address leader_, address weth_) internal returns (WingmanReactive deployed) {
         vm.prank(follower);
-        deployed = new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader_);
+        deployed = new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader_, weth_);
         _registerContract(Config.LASNA_CHAIN_ID, address(deployed));
     }
 
@@ -595,17 +723,92 @@ contract WingmanReactiveTest is ReactiveTest {
         });
     }
 
-    /// @dev PositionOpened's data with the pool's reserves after the buy; WingmanReactive reads nothing else.
+    /// @dev PositionOpened's data with the pool's reserves after the buy and exit prices no pool price reaches.
     function _openedData(uint112 reserve0, uint112 reserve1) internal pure returns (bytes memory) {
-        return abi.encode(uint256(0), uint256(0), reserve0, reserve1, uint256(0), uint256(0));
+        return _openedData(reserve0, reserve1, type(uint256).max, 0);
+    }
+
+    /// @dev PositionOpened's data with these exit prices; WingmanReactive does not read the amounts.
+    function _openedData(uint112 reserve0, uint112 reserve1, uint256 takeProfitPrice, uint256 stopLossPrice)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encode(uint256(0), uint256(0), reserve0, reserve1, takeProfitPrice, stopLossPrice);
     }
 
     /// @dev WingmanReactive handles the executor's PositionOpened, delivered directly as the system contract.
     function _open(address token_, address pool_, uint112 reserve0, uint112 reserve1) internal {
+        _open(token_, pool_, reserve0, reserve1, type(uint256).max, 0);
+    }
+
+    function _open(
+        address token_,
+        address pool_,
+        uint112 reserve0,
+        uint112 reserve1,
+        uint256 takeProfitPrice,
+        uint256 stopLossPrice
+    ) internal {
         vm.prank(Config.SYSTEM_CONTRACT);
         reactive.react(
-            _positionRecord(IWingmanExecutor.PositionOpened.selector, token_, pool_, _openedData(reserve0, reserve1))
+            _positionRecord(
+                IWingmanExecutor.PositionOpened.selector,
+                token_,
+                pool_,
+                _openedData(reserve0, reserve1, takeProfitPrice, stopLossPrice)
+            )
         );
+    }
+
+    // ---------------------------------------------------------------- price-test helpers
+
+    /// @dev Reserves for a price of `milli` thousandths of 1e-9 WETH per token unit (1000 is 1e-9), WETH as token0.
+    function _reserves(uint256 milli) internal pure returns (uint112, uint112) {
+        return (uint112(milli * 1e15), uint112(TOKENS));
+    }
+
+    /// @dev The price of _reserves(milli), as a take-profit or stop-loss line.
+    function _line(uint256 milli) internal pure returns (uint256) {
+        return PoolPrice.spot(milli * 1e15, TOKENS);
+    }
+
+    /// @dev Opens the position in `token` on `pool` at _reserves(milli) with these exit prices, and lets the Sync
+    ///      subscription take effect.
+    function _openAt(uint256 milli, uint256 takeProfitPrice, uint256 stopLossPrice) internal {
+        (uint112 reserve0, uint112 reserve1) = _reserves(milli);
+        _open(address(token), address(pool), reserve0, reserve1, takeProfitPrice, stopLossPrice);
+        _react(FeeMode.Subsidized);
+    }
+
+    /// @dev `pool` trades to _reserves(milli): its Sync reaches WingmanReactive, and any callback it asks for is
+    ///      delivered. Returns the LogRecord test-lib built for that Sync (its hash is the eventId).
+    function _syncAt(uint256 milli) internal returns (IReactive.LogRecord memory) {
+        (uint112 reserve0, uint112 reserve1) = _reserves(milli);
+        _emitSync(pool, reserve0, reserve1);
+        _react(FeeMode.Subsidized);
+        return _syncRecord(address(pool), reserve0, reserve1);
+    }
+
+    /// @dev The last exit delivered was `kind`, set off by `log`, for `token`, with _reserves(benchMilli) as its
+    ///      benchmark.
+    function _assertLastExit(IReactive.LogRecord memory log, uint256 benchMilli, IWingmanExecutor.ExitKind kind)
+        internal
+        view
+    {
+        IWingmanExecutor.Exit memory exit = executor.lastExit();
+        (uint112 reserve0, uint112 reserve1) = _reserves(benchMilli);
+        assertEq(exit.eventId, keccak256(abi.encode(log)), "eventId: the LogRecord that set it off");
+        assertEq(exit.token, address(token));
+        assertEq(exit.reserve0, reserve0, "benchmark, WETH side");
+        assertEq(exit.reserve1, reserve1, "benchmark, token side");
+        assertEq(uint256(exit.kind), uint256(kind), "kind");
+    }
+
+    /// @dev WingmanReactive's state for `pool_`.
+    function _tracked(address pool_) internal view returns (WingmanReactive.Tracked memory tracked) {
+        (tracked.token, tracked.takeProfitAt, tracked.stopLossAt, tracked.takeProfitPrice, tracked.stopLossPrice) =
+            reactive.trackedOf(pool_);
     }
 
     function _close(address token_, address pool_) internal {

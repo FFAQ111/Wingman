@@ -52,7 +52,7 @@ contract EndToEndTest is ReactiveTest {
         // The follower deploys in order: WingmanReactive, the executor that accepts its callbacks, then setExecutor.
         _switchToChain(Config.LASNA_CHAIN_ID);
         vm.prank(follower);
-        reactive = new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+        reactive = new WingmanReactive(Config.BASE_SEPOLIA_CHAIN_ID, leader, address(weth));
         _registerContract(Config.LASNA_CHAIN_ID, address(reactive));
 
         _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);

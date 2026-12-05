@@ -25,9 +25,21 @@ contract RecordingExecutor is IWingmanExecutor {
         lastExitCall = exit;
     }
 
-    /// @dev The other fields are zero: WingmanReactive reads only the token, the pool and the reserves.
+    /// @dev With exit prices no pool price reaches (take profit at the highest price, stop loss at zero), so only the
+    ///      tests that set them see take-profit or stop-loss requests. WingmanReactive does not read the amounts.
     function emitPositionOpened(address token, address pool, uint112 reserve0, uint112 reserve1) external {
-        emit PositionOpened(token, pool, 0, 0, reserve0, reserve1, 0, 0);
+        emit PositionOpened(token, pool, 0, 0, reserve0, reserve1, type(uint256).max, 0);
+    }
+
+    function emitPositionOpened(
+        address token,
+        address pool,
+        uint112 reserve0,
+        uint112 reserve1,
+        uint256 takeProfitPrice,
+        uint256 stopLossPrice
+    ) external {
+        emit PositionOpened(token, pool, 0, 0, reserve0, reserve1, takeProfitPrice, stopLossPrice);
     }
 
     function emitPositionClosed(address token, address pool) external {

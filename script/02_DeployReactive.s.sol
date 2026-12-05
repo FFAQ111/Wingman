@@ -16,7 +16,9 @@ contract DeployReactive is Script {
         address leader = vm.envAddress("LEADER");
 
         vm.startBroadcast();
-        reactive = new WingmanReactive{ value: DemoConfig.REACTIVE_FUNDING }(Config.BASE_SEPOLIA_CHAIN_ID, leader);
+        reactive = new WingmanReactive{ value: DemoConfig.REACTIVE_FUNDING }(
+            Config.BASE_SEPOLIA_CHAIN_ID, leader, Config.BASE_SEPOLIA_WETH
+        );
         vm.stopBroadcast();
 
         console.log("Put this in .env:");

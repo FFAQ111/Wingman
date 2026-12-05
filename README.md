@@ -17,7 +17,7 @@ reaches your take-profit or stop-loss line, Wingman sells the whole position. Th
 Built for the Reactive Omni Buildathon, track 2 "Set It and Forget It". Live on Base Sepolia and Reactive Lasna
 (testnets); see [Mainnet plan](#mainnet-plan).
 
-**Demo video:** TBD
+**Demo video:** [youtu.be/DZpvPU9mvhc](https://youtu.be/DZpvPU9mvhc) (2:46, a live run on testnet)
 
 ## Contents
 

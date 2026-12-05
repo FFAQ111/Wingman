@@ -254,7 +254,7 @@ Reactive 只收得到事件（LogRecord），裡面沒有交易發送者（from�
 - [x] 止盈止損（比價觸發、各自冷卻、executor 現價複查、跟賣的基準 E 和重試、止損視窗、stopFollowing／resumeFollowing、
       untrack；重新部署，最終地址和三條流程的交易記在 docs/superpowers/specs/2026-12-05-take-profit-stop-loss-design.md
       的「實測結果」）。Basescan 驗證原始碼還沒做：要 ETHERSCAN_API_KEY，放到 README 之後
-- [ ] README、架構圖、demo 影片（Fable）。README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值
+- [x] README、架構圖、demo 影片（Fable）。README 寫明 exitSlippageBps 預設 20% 是配合測試網淺池子的值
       （比照 maxDriftBps）；影片主動講一句：跟著 leader 進出一趟約虧 5.4%，是淺池子的手續費和價差造成的；
       止盈做完後，影片主打「價格上漲後自動止盈」
 

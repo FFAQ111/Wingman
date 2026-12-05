@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Follows Wingman's loop on the testnets: the leader's trade on Base Sepolia (a buy's Swap, or the Transfer that moves
-# a held token out), the Reactive transaction on Lasna that reacted to it, and the executor's callback on Base Sepolia.
+# Follows Wingman's loop on the testnets: the trade on Base Sepolia that set it off (the leader's buy, the leader's
+# Transfer that moves a held token out, or any trade whose Sync reaches a take-profit or stop-loss line), the Reactive
+# transaction on Lasna that reacted to it, and the executor's callback on Base Sepolia.
 #
-#   bash script/trace.sh <tx hash>  follow the leader's trade in that Base Sepolia transaction to its callback, timed
+#   bash script/trace.sh <tx hash>  follow the trade in that Base Sepolia transaction to its callback, timed
 #   bash script/trace.sh --recent N the last N trades WingmanReactive sent a callback for, with their latency
-#   bash script/trace.sh --status   check what would stall the loop silently: subscriptions, wiring, fees, WETH,
-#                                   and whether WingmanReactive tracks TOKEN's position (run step 07 only then)
+#   bash script/trace.sh --status   check what would stall the loop silently: subscriptions, following, wiring, fees,
+#                                   WETH, and whether WingmanReactive tracks TOKEN's position (run 07 or 08 only then)
 #
 # The origin transaction hash links the hops: WingmanReactive puts it in the callback payload, so it appears in the
 # system contract's CallbackRequest on Lasna, and the executor indexes it in CallbackHandled. A hop that has not
@@ -33,6 +34,7 @@ REACTSCAN=https://lasna.reactscan.net/tx/
 # IWingmanExecutor.Status, in order; the enum only grows at the end.
 STATUS_NAMES=(Bought Duplicate NotFactoryPool NotWethPool NotLaunched NotBuy LeaderTooSmall LeaderSold Holding
   MaxPositions DailyCap NoFunds PriceDrift Exited NoPosition ExitSlippage TriggerNotMet)
+Q112=5192296858534827628530496329220096 # 2^112: prices are UQ112x112, WETH per smallest token unit times 2^112
 
 usage() {
   sed -n 's/^#   //p' "${BASH_SOURCE[0]}" >&2
@@ -146,12 +148,48 @@ position_report() {
       if [ -n "$recorded" ] && [ "$recorded" = "$current" ]; then
         report "Position in TOKEN" ok "executor holds $tokens; WingmanReactive tracks pool $pool (Sync active), benchmark = reserves now"
       else
-        report "Position in TOKEN" problem "WingmanReactive's benchmark (${recorded:-?}) is not the pool's reserves now (${current:-?}): a Sync not seen yet, or missed; step 07's rehearsal assumes they match"
+        report "Position in TOKEN" problem "WingmanReactive's benchmark (${recorded:-?}) is not the pool's reserves now (${current:-?}): a Sync not seen yet, or missed; steps 07 and 08 rehearse with the reserves now"
       fi
+      exit_report "$pool" "$current"
       ;;
     absent) report "Position in TOKEN" problem "WingmanReactive tracks pool $pool, but its Sync subscription is not active yet" ;;
     inactive) report "Position in TOKEN" problem "the Sync subscription on $pool is inactive: WingmanReactive owes lREACT" ;;
     *) report "Position in TOKEN" problem "could not read rnk_getFilters from $LASNA_RPC_URL" ;;
+  esac
+}
+
+# How far the pool's price is from TOKEN's take-profit and stop-loss lines, and whether a leader exit is waiting for a
+# retry. Ratios in floating point (jq): enough for a percentage.
+exit_report() { # pool, "reserve0 reserve1 " of the pool now
+  local lines take_profit stop_loss weth_side token_side reserves tracked away
+  lines=$(base call "$EXECUTOR" "positionOf(address)(uint256,uint256,uint256)" "$TOKEN" 2> /dev/null |
+    awk 'NR >= 2 { printf "%s ", $1 }') || lines=""
+  read -r take_profit stop_loss <<< "$lines"
+  read -r -a reserves <<< "$2"
+  if [ -z "$take_profit" ] || [ "${#reserves[@]}" -ne 2 ]; then
+    report "Exit lines" problem "cannot read the position's lines or the pool's reserves"
+    return 0
+  fi
+  if [[ $(lower "$WETH") < $(lower "$TOKEN") ]]; then
+    weth_side=${reserves[0]} token_side=${reserves[1]}
+  else
+    weth_side=${reserves[1]} token_side=${reserves[0]}
+  fi
+  away=$(jq -nr --argjson tp "$take_profit" --argjson sl "$stop_loss" --argjson w "$weth_side" --argjson t "$token_side" \
+    --argjson q "$Q112" '($w * $q / $t) as $price
+      | def pct: (. * 10 | round) / 10;
+      (if $price >= $tp then "at or over take profit" else "take profit +\(($tp / $price - 1) * 100 | pct)% away" end)
+      + ", " +
+      (if $price <= $sl then "at or under stop loss" else "stop loss -\((1 - $sl / $price) * 100 | pct)% away" end)') ||
+    away="?"
+  report "Exit lines" ok "$away"
+  tracked=$(lasna call "$REACTIVE" \
+    "trackedOf(address)(address,uint32,uint32,uint32,uint256,uint256,(uint112,uint112),(uint112,uint112),(uint112,uint112),uint32)" \
+    "$1" 2> /dev/null | sed -n 7p) || tracked=""
+  case $tracked in
+    "") report "Leader exit" problem "cannot read trackedOf on Lasna: a WingmanReactive from before 12/5?" ;;
+    "(0, 0)") ;;
+    *) report "Leader exit" ok "pending: retried once the price is back at its estimate $tracked" ;;
   esac
 }
 
@@ -175,6 +213,11 @@ status_report() {
   fi
   subscription_report "Positions opened" "$executor" "$POSITION_OPENED" null null null
   subscription_report "Positions closed" "$executor" "$POSITION_CLOSED" null null null
+  case $(lasna call "$REACTIVE" "following()(bool)" 2> /dev/null || true) in
+    true) report "Following" ok "leader buys are copied" ;;
+    false) report "Following" problem "stopped by stopFollowing(): leader buys are not copied; resumeFollowing() restarts" ;;
+    *) report "Following" problem "cannot read following() on Lasna: a WingmanReactive from before 12/5, or REACTIVE is wrong" ;;
+  esac
 
   set_executor=$(read_address lasna "$REACTIVE" "executor()(address)")
   if [ "$set_executor" = "$executor" ]; then
@@ -313,9 +356,9 @@ trace_one() { # origin tx hash
   origin_time=$(block_time base "$origin_block")
   if ! jq -e --arg swap "$SWAP" --arg transfer "$TRANSFER" \
     'any(.logs[]; .topics[0] == $swap or .topics[0] == $transfer)' <<< "$receipt" > /dev/null; then
-    echo "note: this transaction emitted no Swap and no Transfer, so there is no leader trade in it to follow"
+    echo "note: this transaction emitted no Swap and no Transfer, so there is no trade in it to follow"
   fi
-  printf '%-12s %-13s block %-10s %s\n%-12s %s%s\n' "Leader trade" "Base Sepolia" "$origin_block" \
+  printf '%-12s %-13s block %-10s %s\n%-12s %s%s\n' "Trade" "Base Sepolia" "$origin_block" \
     "$(utc "$origin_time")" "" "$BASESCAN" "$tx"
 
   REQUEST="" CALLBACK="" NEXT_BASE_BLOCK=$origin_block
@@ -378,7 +421,7 @@ recent() { # n
     return 1
   }
 
-  printf '%-68s %-10s %-10s %s\n' "Leader trade (Base Sepolia)" "Reactive" "Callback" "Status"
+  printf '%-68s %-10s %-10s %s\n' "Trade (Base Sepolia)" "Reactive" "Callback" "Status"
   for item in "${items[@]:0:n}"; do
     read -r lasna_tx lasna_block origin <<< "$item"
     origin=$(lower "$origin")
@@ -404,7 +447,7 @@ recent() { # n
 
   if [ "${#latencies[@]}" -gt 0 ]; then
     mapfile -t latencies < <(printf '%s\n' "${latencies[@]}" | sort -n)
-    printf '\nLeader trade -> callback over %s trades: min %ss, median %ss, max %ss\n' "${#latencies[@]}" \
+    printf '\nTrade -> callback over %s trades: min %ss, median %ss, max %ss\n' "${#latencies[@]}" \
       "${latencies[0]}" "${latencies[$(((${#latencies[@]} - 1) / 2))]}" "${latencies[-1]}"
   fi
 }

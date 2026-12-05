@@ -11,6 +11,8 @@ reaches your take-profit or stop-loss line, Wingman sells the whole position. Th
   sale proceeds are paid straight back to you.
 - **Reactive does real work:** WingmanReactive filters the leader's trades, tracks positions, subscribes to a pool's
   price only while you hold it, and decides when to exit. Every callback is checked again on arrival.
+- **Watch it work:** a read-only [monitor page](#watch-it-in-a-browser) shows every trade's three hops as they land,
+  your position against its lines, and whether fees and limits still let the loop run.
 
 Built for the Reactive Omni Buildathon, track 2 "Set It and Forget It". Live on Base Sepolia and Reactive Lasna
 (testnets); see [Mainnet plan](#mainnet-plan).

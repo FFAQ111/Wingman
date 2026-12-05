@@ -8,6 +8,7 @@ import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 import { Config } from "./Config.sol";
 import { Rehearsal } from "./Rehearsal.sol";
 import { WingmanExecutor } from "../src/WingmanExecutor.sol";
+import { PoolPrice } from "../src/libraries/PoolPrice.sol";
 import { V2Router } from "../src/demo/V2Router.sol";
 import { IUniswapV2Pair } from "../src/interfaces/IUniswapV2.sol";
 import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
@@ -15,10 +16,11 @@ import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
 /// @title LeaderSell — step 07, leader account, Base Sepolia
 /// @notice The leader sells all of TOKEN through the demo router; WingmanReactive sees the leader's Transfer and the
 ///         executor sells our position. As step 06 does for the buy, forge's simulation first rehearses the exit on
-///         the fork: the executor gets the exit the way the callback proxy would deliver it, with the pool's reserves
-///         from just before the sell as the benchmark (what WingmanReactive holds if it saw every Sync), and the script
-///         reverts, so nothing is sent, unless the verdict is Exited. Run it once `trace.sh --status` shows
-///         WingmanReactive tracking TOKEN: a sell before that is not followed.
+///         the fork: the executor gets the exit the way the callback proxy would deliver it, with WingmanReactive's
+///         benchmark, the pool as estimated after the leader's sale (PoolPrice.afterSale, from the reserves just
+///         before the sell, which WingmanReactive holds if it saw every Sync), and the script reverts, so nothing is
+///         sent, unless the verdict is Exited. Run it once `trace.sh --status` shows WingmanReactive tracking TOKEN: a
+///         sell before that is not followed.
 contract LeaderSell is Script {
     function run() external returns (IWingmanExecutor.Status status, uint256 callbackGas) {
         require(block.chainid == Config.BASE_SEPOLIA_CHAIN_ID, "run with --rpc-url base_sepolia");
@@ -30,6 +32,12 @@ contract LeaderSell is Script {
         IUniswapV2Pair pool = IUniswapV2Pair(executor.FACTORY().getPair(token, address(executor.WETH())));
         // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed
         (uint112 reserve0, uint112 reserve1,) = pool.getReserves();
+        // The router sells the leader's whole balance: the amount in the leader's Transfer.
+        bool wethIs0 = PoolPrice.wethIsToken0(address(executor.WETH()), token);
+        (uint112 wethReserve, uint112 tokenReserve) = PoolPrice.sides(reserve0, reserve1, wethIs0);
+        (uint112 wethAfter, uint112 tokenAfter) =
+            PoolPrice.afterSale(wethReserve, tokenReserve, IERC20(token).balanceOf(leader));
+        (uint112 bench0, uint112 bench1) = PoolPrice.inPoolOrder(wethAfter, tokenAfter, wethIs0);
 
         vm.recordLogs();
         vm.startBroadcast();
@@ -38,7 +46,7 @@ contract LeaderSell is Script {
         // No minimum output: the demo leader needs no protection on testnet. DemoMarket.t.sol covers minOut.
         router.sell(token, 0);
         vm.stopBroadcast();
-        IWingmanExecutor.Exit memory exit = _leaderExit(vm.getRecordedLogs(), token, leader, reserve0, reserve1);
+        IWingmanExecutor.Exit memory exit = _leaderExit(vm.getRecordedLogs(), token, leader, bench0, bench1);
 
         // The rehearsal: a local call only, after the broadcast has stopped.
         vm.recordLogs();

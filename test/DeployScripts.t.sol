@@ -10,6 +10,7 @@ import { SetExecutor } from "../script/04_SetExecutor.s.sol";
 import { Launch } from "../script/05_Launch.s.sol";
 import { LeaderBuy } from "../script/06_LeaderBuy.s.sol";
 import { LeaderSell } from "../script/07_LeaderSell.s.sol";
+import { MarketPump } from "../script/08_MarketPump.s.sol";
 import { Config } from "../script/Config.sol";
 import { DemoConfig } from "../script/DemoConfig.sol";
 import { WingmanExecutor } from "../src/WingmanExecutor.sol";
@@ -37,6 +38,7 @@ contract DeployScriptsTest is Test {
         Launch launch = new Launch();
         LeaderBuy leaderBuy = new LeaderBuy();
         LeaderSell leaderSell = new LeaderSell();
+        MarketPump marketPump = new MarketPump();
 
         vm.expectRevert(bytes(BASE_ONLY));
         deployMarket.run();
@@ -52,12 +54,14 @@ contract DeployScriptsTest is Test {
         leaderBuy.run();
         vm.expectRevert(bytes(BASE_ONLY));
         leaderSell.run();
+        vm.expectRevert(bytes(BASE_ONLY));
+        marketPump.run();
     }
 
-    /// 01 -> 03 -> 05 -> 06 -> 07 on Base Sepolia, with a stand-in WingmanReactive address: the executor is wired to
-    /// what the earlier steps deployed, 06 broadcasts only a buy whose copy the executor would make, and 07 only a
-    /// sell whose exit the executor would make.
-    function test_baseSepoliaSteps_rehearseTheCopyBuyAndExit() public {
+    /// 01 -> 03 -> 05 -> 06 -> 07, then 05 -> 06 -> 08, on Base Sepolia, with a stand-in WingmanReactive address: the
+    /// executor is wired to what the earlier steps deployed, 06 broadcasts only a buy whose copy the executor would
+    /// make, 07 only a sell whose exit the executor would make, and 08 only a pump whose take profit it would make.
+    function test_baseSepoliaSteps_rehearseTheCopyBuyExitAndTakeProfit() public {
         vm.skip(block.chainid != Config.BASE_SEPOLIA_CHAIN_ID);
         vm.deal(DEFAULT_SENDER, 1 ether);
         address reactive = makeAddr("reactive");
@@ -112,6 +116,32 @@ contract DeployScriptsTest is Test {
         assertEq(left, 0, "the position is closed");
         assertGt(IERC20(Config.BASE_SEPOLIA_WETH).balanceOf(DEFAULT_SENDER), ownerWeth, "the owner got the WETH");
         emit log_named_uint("exit callback gas on the fork", exitGas);
+
+        // A second run, ending at take profit instead.
+        (address second,) = new Launch().run();
+        vm.setEnv("TOKEN", vm.toString(second));
+        (status,) = leaderBuy.run();
+        assertEq(uint256(status), uint256(IWingmanExecutor.Status.Bought));
+
+        // Step 08 run by the leader: its buy would be copied (Holding), so the script refuses.
+        MarketPump marketPump = new MarketPump();
+        vm.expectRevert(
+            bytes("rehearsal: this buy pays LEADER, which the executor would copy; run it with --account market")
+        );
+        marketPump.run();
+
+        vm.setEnv("LEADER", vm.toString(makeAddr("leader")));
+        ownerWeth = IERC20(Config.BASE_SEPOLIA_WETH).balanceOf(DEFAULT_SENDER);
+        (IWingmanExecutor.Status pumpStatus, uint256 pumpGas) = marketPump.run();
+        assertEq(uint256(pumpStatus), uint256(IWingmanExecutor.Status.Exited));
+        (uint256 heldAfter,,) = executor.positionOf(second);
+        assertEq(heldAfter, 0, "the position is closed");
+        assertGt(
+            IERC20(Config.BASE_SEPOLIA_WETH).balanceOf(DEFAULT_SENDER) - ownerWeth,
+            DemoConfig.MAX_PER_TRADE,
+            "back with more than the copy cost"
+        );
+        emit log_named_uint("take-profit callback gas on the fork", pumpGas);
     }
 
     /// 02 -> 04 on Lasna, with a stand-in executor address.
@@ -130,6 +160,8 @@ contract DeployScriptsTest is Test {
         assertEq(reactive.OWNER(), DEFAULT_SENDER);
         assertEq(reactive.LEADER(), leader);
         assertEq(reactive.TRADING_CHAIN_ID(), Config.BASE_SEPOLIA_CHAIN_ID);
+        assertEq(reactive.WETH(), Config.BASE_SEPOLIA_WETH);
+        assertTrue(reactive.following());
         assertEq(address(reactive).balance, DemoConfig.REACTIVE_FUNDING);
         assertEq(reactive.executor(), executor);
     }

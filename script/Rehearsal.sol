@@ -5,8 +5,8 @@ import { Vm } from "forge-std/Vm.sol";
 import { IWingmanExecutor } from "../src/interfaces/IWingmanExecutor.sol";
 
 /// @title Rehearsal
-/// @notice What steps 06 and 07 share to rehearse a callback on the fork before broadcasting: the executor's verdict,
-///         read from its CallbackHandled, and the verdict's name.
+/// @notice What steps 06, 07 and 08 share to rehearse a callback on the fork before broadcasting: the executor's
+///         verdict, read from its CallbackHandled, and the verdict's name.
 library Rehearsal {
     /// @dev The status in the executor's CallbackHandled; every callback that does not revert emits one.
     function handledStatus(Vm.Log[] memory logs, address executor) internal pure returns (IWingmanExecutor.Status) {

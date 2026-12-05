@@ -692,6 +692,107 @@ contract WingmanReactiveTest is ReactiveTest {
         vm.stopPrank();
     }
 
+    // ---------------------------------------------------------------- following and untracking
+
+    /// stopFollowing ends copy buys with the same criteria the constructor subscribed with, or nothing would stop.
+    function test_stopFollowing_unsubscribesTheLeaderSwapsWithTheSameArguments() public {
+        vm.expectCall(Config.SYSTEM_CONTRACT, _leaderSwapsCall(ISubscriptionService.unsubscribe.selector));
+        vm.expectEmit(address(reactive));
+        emit WingmanReactive.FollowingSet(false);
+        vm.prank(follower);
+        reactive.stopFollowing();
+        assertFalse(reactive.following());
+    }
+
+    /// A leader buy the network delivers before the unsubscription takes effect is not copied.
+    function test_stopFollowing_lateSwapIsNotCopied() public {
+        vm.prank(follower);
+        reactive.stopFollowing();
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.prank(Config.SYSTEM_CONTRACT);
+        reactive.react(_record(address(pool), IN, 0, 0, OUT, leader));
+    }
+
+    function test_resumeFollowing_subscribesAgainAndCopies() public {
+        vm.prank(follower);
+        reactive.stopFollowing();
+        vm.expectCall(Config.SYSTEM_CONTRACT, _leaderSwapsCall(ISubscriptionService.subscribe.selector));
+        vm.expectEmit(address(reactive));
+        emit WingmanReactive.FollowingSet(true);
+        vm.prank(follower);
+        reactive.resumeFollowing();
+        assertTrue(reactive.following());
+
+        _swap(pool, IN, 0, 0, OUT, leader);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.calls(), 1, "copied again");
+    }
+
+    /// A second stop or resume would subscribe twice (two copy-buy requests per leader buy) or unsubscribe nothing.
+    function test_followingSwitches_onlyOwner_andRefuseRepeats() public {
+        address stranger = makeAddr("stranger");
+        vm.prank(stranger);
+        vm.expectRevert(WingmanReactive.NotOwner.selector);
+        reactive.stopFollowing();
+        vm.prank(stranger);
+        vm.expectRevert(WingmanReactive.NotOwner.selector);
+        reactive.resumeFollowing();
+
+        vm.prank(follower);
+        vm.expectRevert(WingmanReactive.AlreadyFollowing.selector);
+        reactive.resumeFollowing();
+        vm.prank(follower);
+        reactive.stopFollowing();
+        vm.prank(follower);
+        vm.expectRevert(WingmanReactive.NotFollowing.selector);
+        reactive.stopFollowing();
+    }
+
+    /// For a PositionClosed WingmanReactive missed: the pool is forgotten and its Sync subscription stopped, so the
+    /// leader's later transfers of that token and the pool's trades no longer ask for exits.
+    function test_untrack_clearsTrackingAndUnsubscribesTheSync() public {
+        _open(address(token), address(pool), 5e17, 9e26, PoolPrice.spot(6e17, 8e26), 0);
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT, _syncSubscriptionCall(ISubscriptionService.unsubscribe.selector, address(pool))
+        );
+        vm.expectEmit(address(reactive));
+        emit WingmanReactive.Untracked(address(token), address(pool));
+        vm.prank(follower);
+        reactive.untrack(address(token));
+        assertEq(reactive.poolOf(address(token)), address(0));
+        (uint112 reserve0, uint112 reserve1) = reactive.reservesOf(address(pool));
+        assertEq(reserve0, 0);
+        assertEq(reserve1, 0);
+        assertEq(_tracked(address(pool)).token, address(0));
+
+        vm.expectCall(Config.SYSTEM_CONTRACT, abi.encodeWithSelector(ISystemContract.requestCallbackV_1_0.selector), 0);
+        vm.startPrank(Config.SYSTEM_CONTRACT);
+        reactive.react(_transferRecord(address(token), leader, address(pool), abi.encode(uint256(1e25))));
+        reactive.react(_syncRecord(address(pool), 6e17, 8e26)); // at the take-profit line it had
+        vm.stopPrank();
+    }
+
+    function test_untrack_onlyOwner_andOnlyTracked() public {
+        _open(address(token), address(pool), 5e17, 9e26);
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(WingmanReactive.NotOwner.selector);
+        reactive.untrack(address(token));
+        vm.prank(follower);
+        vm.expectRevert(WingmanReactive.NotTracked.selector);
+        reactive.untrack(address(otherToken));
+    }
+
+    /// The PositionClosed that untrack stood in for may still arrive: it must not unsubscribe a second time.
+    function test_positionClosedAfterUntrack_doesNotUnsubscribeAgain() public {
+        _open(address(token), address(pool), 5e17, 9e26);
+        vm.prank(follower);
+        reactive.untrack(address(token));
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT, _syncSubscriptionCall(ISubscriptionService.unsubscribe.selector, address(pool)), 0
+        );
+        _close(address(token), address(pool));
+    }
+
     // ---------------------------------------------------------------- owner
 
     function test_setExecutor_onlyOwner_nonZero_onlyOnce() public {
@@ -1008,6 +1109,20 @@ contract WingmanReactiveTest is ReactiveTest {
         vm.prank(Config.SYSTEM_CONTRACT);
         reactive.react(
             _positionRecord(IWingmanExecutor.PositionClosed.selector, token_, pool_, abi.encode(uint256(0), uint256(0)))
+        );
+    }
+
+    /// @dev The call that subscribes to the leader's Swaps on any pool, as the constructor does, or with unsubscribe's
+    ///      selector stops it.
+    function _leaderSwapsCall(bytes4 selector) internal view returns (bytes memory) {
+        return abi.encodeWithSelector(
+            selector,
+            Config.BASE_SEPOLIA_CHAIN_ID,
+            address(0),
+            uint256(IUniswapV2Pair.Swap.selector),
+            OmniConstants.REACTIVE_IGNORE,
+            uint256(uint160(leader)),
+            OmniConstants.REACTIVE_IGNORE
         );
     }
 

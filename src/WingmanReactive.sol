@@ -60,12 +60,20 @@ contract WingmanReactive is AbstractReactive {
     mapping(address pool => Reserves) public reservesOf;
     /// @notice Each held pool's position and exit state.
     mapping(address pool => Tracked) public trackedOf;
+    /// @notice Whether the leader's buys are copied: stopFollowing turns it off, resumeFollowing back on. Positions
+    ///         already open are followed out either way.
+    bool public following;
 
     event ExecutorSet(address executor);
+    event FollowingSet(bool following);
+    event Untracked(address indexed token, address indexed pool);
 
     error NotOwner();
     error ExecutorAlreadySet();
     error ZeroAddress();
+    error NotFollowing();
+    error AlreadyFollowing();
+    error NotTracked();
 
     modifier onlyOwner() {
         _onlyOwner();
@@ -84,6 +92,7 @@ contract WingmanReactive is AbstractReactive {
         TRADING_CHAIN_ID = tradingChainId;
         LEADER = leader;
         WETH = weth;
+        following = true;
         SYSTEM.subscribe(
             tradingChainId,
             address(0),
@@ -140,6 +149,33 @@ contract WingmanReactive is AbstractReactive {
         );
     }
 
+    /// @notice Stops copying the leader's buys: unsubscribes from the leader's Swaps with the constructor's criteria.
+    ///         Positions already open still exit with the leader, at take profit or at stop loss.
+    function stopFollowing() external onlyOwner {
+        require(following, NotFollowing());
+        following = false;
+        emit FollowingSet(false);
+        _leaderSwaps(false);
+    }
+
+    /// @notice Copies the leader's buys again: subscribes to the leader's Swaps with the constructor's criteria.
+    function resumeFollowing() external onlyOwner {
+        require(!following, AlreadyFollowing());
+        following = true;
+        emit FollowingSet(true);
+        _leaderSwaps(true);
+    }
+
+    /// @notice Forgets the position in `token` and stops its pool's Sync subscription, as a PositionClosed would: for
+    ///         one this contract missed (while it owed lREACT, say). If the position is in fact still open, it no
+    ///         longer exits by itself; close it on the executor with closePosition or withdrawPosition.
+    function untrack(address token) external onlyOwner {
+        address pool = poolOf[token];
+        require(pool != address(0), NotTracked());
+        emit Untracked(token, pool);
+        _untrack(token, pool);
+    }
+
     /// @notice Sends leftover fee lREACT back to the owner, e.g. before redeploying: with nothing left to pay its
     ///         fees, this contract stops reacting. The owner is the only recipient.
     function withdraw(uint256 amount) external onlyOwner {
@@ -156,10 +192,11 @@ contract WingmanReactive is AbstractReactive {
         require(msg.sender == OWNER, NotOwner());
     }
 
-    /// @dev A Swap that paid the leader and can be a buy goes to the executor's onLeaderSwap.
+    /// @dev A Swap that paid the leader and can be a buy goes to the executor's onLeaderSwap. While following is off,
+    ///      a Swap the network still delivers before the unsubscription takes effect is not copied.
     function _onSwap(LogRecord calldata log) private {
         address executor_ = executor;
-        if (executor_ == address(0)) return;
+        if (executor_ == address(0) || !following) return;
         // Anyone can emit a log with Swap's topic0 and the leader as topic2, with any data; decoding it could revert.
         if (log.data.length != 4 * 32) return;
         (uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out) =
@@ -305,6 +342,18 @@ contract WingmanReactive is AbstractReactive {
             REACTIVE_IGNORE,
             REACTIVE_IGNORE
         );
+    }
+
+    /// @dev Subscribes to the leader's Swaps on any pool, or unsubscribes, with the constructor's exact criteria: an
+    ///      unsubscription with any other criteria would match nothing.
+    function _leaderSwaps(bool subscribe) private {
+        uint256 swap = uint256(IUniswapV2Pair.Swap.selector);
+        uint256 recipient = uint256(uint160(LEADER));
+        if (subscribe) {
+            SYSTEM.subscribe(TRADING_CHAIN_ID, address(0), swap, REACTIVE_IGNORE, recipient, REACTIVE_IGNORE);
+        } else {
+            SYSTEM.unsubscribe(TRADING_CHAIN_ID, address(0), swap, REACTIVE_IGNORE, recipient, REACTIVE_IGNORE);
+        }
     }
 
     /// @dev Asks the executor to sell the position in `token`, with these reserves (in the pool's order) as the

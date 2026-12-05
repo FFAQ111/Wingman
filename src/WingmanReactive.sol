@@ -31,6 +31,9 @@ contract WingmanReactive is AbstractReactive {
         uint256 takeProfitPrice; // PositionOpened's lines, UQ112x112 as PoolPrice prices them
         uint256 stopLossPrice;
         Reserves leaderExit; // E, the leader exit's benchmark while one is pending (pool order); zero means none
+        Reserves stopLossBench; // the stop loss's benchmark while the price is under its line (see _moveStopLossWindow)
+        Reserves windowMax; // the highest price seen in the current window under the line
+        uint32 windowEndsAt; // when that window ends; zero while the price is above the line
     }
 
     /// @notice Gas for each executor callback. Fees are charged on gas used, so the headroom costs nothing: a copy buy
@@ -251,12 +254,12 @@ contract WingmanReactive is AbstractReactive {
         _requestExit(log, token, reserve0, reserve1, IWingmanExecutor.ExitKind.LeaderExit);
     }
 
-    /// @dev A held pool traded: record its reserves, then ask for at most one exit, the first of these whose cooldown
-    ///      has passed: a take profit if the price reached its line, with this Sync as its benchmark; a stop loss if
-    ///      the price reached its line, with the reserves recorded before this Sync, so that the dump that crossed
-    ///      the line is not its own floor; a pending leader exit if the price is back at E, with E again as its
-    ///      benchmark (an attacker who holds the price down cannot drag it lower). One request at most, because two
-    ///      requests from one Sync would share an eventId and the executor would take the second for a repeat.
+    /// @dev A held pool traded: record its reserves, move the stop loss's window, then ask for at most one exit, the
+    ///      first of these whose cooldown has passed: a take profit if the price reached its line, with this Sync as
+    ///      its benchmark; a stop loss if the price reached its line, with the window's benchmark (_moveStopLossWindow);
+    ///      a pending leader exit if the price is back at E, with E again as its benchmark (an attacker who holds the
+    ///      price down cannot drag it lower). One request at most, because two requests from one Sync would share an
+    ///      eventId and the executor would take the second for a repeat.
     function _onSync(LogRecord calldata log) private {
         address pool = log.contractAddress;
         Tracked storage tracked = trackedOf[pool];
@@ -271,12 +274,15 @@ contract WingmanReactive is AbstractReactive {
         bool wethIs0 = PoolPrice.wethIsToken0(WETH, token);
         (uint256 wethReserve, uint256 tokenReserve) = PoolPrice.sides(reserve0, reserve1, wethIs0);
         uint256 price = PoolPrice.spot(wethReserve, tokenReserve);
+        bool belowStopLoss = PoolPrice.atOrBelow(price, tracked.stopLossPrice);
+        _moveStopLossWindow(tracked, belowStopLoss, before, Reserves(reserve0, reserve1), price, wethIs0);
         if (PoolPrice.atOrAbove(price, tracked.takeProfitPrice) && _cooledDown(tracked.takeProfitAt)) {
             tracked.takeProfitAt = _cooledDownAt();
             _requestExit(log, token, reserve0, reserve1, IWingmanExecutor.ExitKind.TakeProfit);
-        } else if (PoolPrice.atOrBelow(price, tracked.stopLossPrice) && _cooledDown(tracked.stopLossAt)) {
+        } else if (belowStopLoss && _cooledDown(tracked.stopLossAt)) {
             tracked.stopLossAt = _cooledDownAt();
-            _requestExit(log, token, before.reserve0, before.reserve1, IWingmanExecutor.ExitKind.StopLoss);
+            Reserves memory bench = tracked.stopLossBench;
+            _requestExit(log, token, bench.reserve0, bench.reserve1, IWingmanExecutor.ExitKind.StopLoss);
         } else if (tracked.leaderExit.reserve0 != 0 && _cooledDown(tracked.leaderExitAt)) {
             Reserves memory estimate = tracked.leaderExit;
             (uint256 wethEstimate, uint256 tokenEstimate) =
@@ -285,6 +291,38 @@ contract WingmanReactive is AbstractReactive {
                 tracked.leaderExitAt = _cooledDownAt();
                 _requestExit(log, token, estimate.reserve0, estimate.reserve1, IWingmanExecutor.ExitKind.LeaderExit);
             }
+        }
+    }
+
+    /// @dev Moves the stop loss's benchmark on every Sync, whether or not a request follows. Above the line there is
+    ///      no window. On crossing it, the benchmark is the price before the crossing and a window of COOLDOWN opens;
+    ///      each time a window ends with the price still under the line, the benchmark becomes the highest price seen
+    ///      in that window and the next one opens. So a stop loss sells into a low price only once that price has
+    ///      stood under the line for a whole window: a dump that is bought back at once (even one timed to land just
+    ///      before a cooldown ends) never becomes the floor, while a real crash does, a window later. The benchmark
+    ///      and the highest price are meaningful only while a window is open.
+    function _moveStopLossWindow(
+        Tracked storage tracked,
+        bool below,
+        Reserves memory before,
+        Reserves memory current,
+        uint256 price,
+        bool wethIs0
+    ) private {
+        if (!below) {
+            if (tracked.windowEndsAt != 0) tracked.windowEndsAt = 0;
+        } else if (tracked.windowEndsAt == 0) {
+            tracked.stopLossBench = before;
+            tracked.windowMax = current;
+            tracked.windowEndsAt = _cooledDownAt();
+        } else if (_cooledDown(tracked.windowEndsAt)) {
+            tracked.stopLossBench = tracked.windowMax;
+            tracked.windowMax = current;
+            tracked.windowEndsAt = _cooledDownAt();
+        } else {
+            Reserves memory highest = tracked.windowMax;
+            (uint112 wethHighest, uint112 tokenHighest) = PoolPrice.sides(highest.reserve0, highest.reserve1, wethIs0);
+            if (price > PoolPrice.spot(wethHighest, tokenHighest)) tracked.windowMax = current;
         }
     }
 
@@ -306,7 +344,10 @@ contract WingmanReactive is AbstractReactive {
             leaderExitAt: 0,
             takeProfitPrice: takeProfitPrice,
             stopLossPrice: stopLossPrice,
-            leaderExit: Reserves(0, 0)
+            leaderExit: Reserves(0, 0),
+            stopLossBench: Reserves(0, 0),
+            windowMax: Reserves(0, 0),
+            windowEndsAt: 0
         });
         SYSTEM.subscribe(
             TRADING_CHAIN_ID,

@@ -252,7 +252,7 @@ contract WingmanReactiveTest is ReactiveTest {
         _close(address(otherToken), address(otherPool));
         _open(address(otherToken), address(otherPool), 5e17, 9e26);
         _reactGas(_transferRecord(address(otherToken), leader, address(otherPool), abi.encode(uint256(1e25))));
-        vm.warp(block.timestamp + reactive.COOLDOWN());
+        vm.warp(vm.getBlockTimestamp() + reactive.COOLDOWN());
         uint256 retry = _reactGas(_syncRecord(address(otherPool), 5e17, 9e26));
         console2.log("react() gas, copy-buy request:", copyBuy);
         console2.log("react() gas, PositionOpened:", opened);
@@ -382,7 +382,7 @@ contract WingmanReactiveTest is ReactiveTest {
     /// after the cooldown shows the price back at E, with E itself as the benchmark again.
     function test_blockedLeaderExit_retriesOnceThePriceIsBackAtTheEstimate() public {
         _openAt(1000, type(uint256).max, 0);
-        uint256 start = block.timestamp;
+        uint256 start = vm.getBlockTimestamp();
         _emitTransfer(token, leader, address(pool), 1e26);
         _react(FeeMode.Subsidized);
         assertEq(executor.exitCalls(), 1, "the leader's exit");
@@ -407,7 +407,7 @@ contract WingmanReactiveTest is ReactiveTest {
     /// price of 0.75 is under the first estimate (about 0.83) but over the second (about 0.51).
     function test_secondLeaderTransfer_replacesTheEstimate() public {
         _openAt(1000, type(uint256).max, 0);
-        uint256 start = block.timestamp;
+        uint256 start = vm.getBlockTimestamp();
         _emitTransfer(token, leader, address(pool), 1e26);
         _react(FeeMode.Subsidized);
         vm.warp(start + 1);
@@ -466,7 +466,7 @@ contract WingmanReactiveTest is ReactiveTest {
     /// profit: two requests from one Sync would share an eventId, and the executor would drop the second.
     function test_oneSync_requestsAtMostOneExit() public {
         _openAt(1000, _line(1500), 0);
-        uint256 start = block.timestamp;
+        uint256 start = vm.getBlockTimestamp();
         _emitTransfer(token, leader, address(pool), 1e26);
         _react(FeeMode.Subsidized);
         vm.warp(start + 20);
@@ -564,6 +564,9 @@ contract WingmanReactiveTest is ReactiveTest {
         assertEq(tracked.leaderExitAt, 0);
         assertEq(tracked.leaderExit.reserve0, 0, "no pending leader exit");
         assertEq(tracked.leaderExit.reserve1, 0);
+        assertEq(tracked.windowEndsAt, 0, "no stop-loss window open");
+        assertEq(tracked.stopLossBench.reserve0, 0);
+        assertEq(tracked.windowMax.reserve0, 0);
         _syncAt(1600);
         assertEq(executor.exitCalls(), 4, "requested at once");
     }
@@ -617,7 +620,7 @@ contract WingmanReactiveTest is ReactiveTest {
     /// One request per cooldown: the next Syncs over the line wait until COOLDOWN has passed since the request.
     function test_takeProfit_waitsOutItsCooldown() public {
         _openAt(1000, _line(1500), _line(700));
-        uint256 start = block.timestamp;
+        uint256 start = vm.getBlockTimestamp();
         _syncAt(1600);
         assertEq(executor.exitCalls(), 1);
         vm.warp(start + 19);
@@ -632,7 +635,7 @@ contract WingmanReactiveTest is ReactiveTest {
     /// A take profit that came to nothing (the pump faded) must not hold back the stop loss of a crash after it.
     function test_stopLoss_hasItsOwnCooldown() public {
         _openAt(1000, _line(1500), _line(700));
-        uint256 start = block.timestamp;
+        uint256 start = vm.getBlockTimestamp();
         _syncAt(1600);
         vm.warp(start + 5);
         IReactive.LogRecord memory log = _syncAt(500);
@@ -690,6 +693,109 @@ contract WingmanReactiveTest is ReactiveTest {
         reactive.react(_syncRecord(address(pool), 0, 9e26));
         reactive.react(_syncRecord(address(pool), 5e17, 0));
         vm.stopPrank();
+    }
+
+    // ---------------------------------------------------------------- the stop-loss window
+
+    /// The review's sequence: a dip and buy-back in one transaction starts the stop loss's cooldown, a deep dump lands
+    /// just before it ends, and a small trade follows. The request then still carries the price before the dump.
+    function test_stopLoss_whiteTriggerThenLateDump_keepsThePriceBeforeTheDump() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = vm.getBlockTimestamp();
+        _syncAt(690); // crosses: requested against 1000
+        _syncAt(1000); // bought back in the same transaction: back above the line
+        vm.warp(start + 19);
+        _syncAt(300); // crosses again; the cooldown holds the request
+        assertEq(executor.exitCalls(), 1);
+        vm.warp(start + 20);
+        IReactive.LogRecord memory trade = _syncAt(300);
+        assertEq(executor.exitCalls(), 2);
+        _assertLastExit(trade, 1000, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// The only test that tells the window's highest price from "switch to the current price after 20 s": a dip held
+    /// under the line for 20 s, then a deep dump just before the trade that ends the window.
+    function test_stopLoss_shallowHoldThenDeepDump_needsTheDumpToStand() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = vm.getBlockTimestamp();
+        _syncAt(690); // crosses: requested against 1000, window opens at 690
+        vm.warp(start + 19);
+        _syncAt(300); // inside the window, below its highest price
+        vm.warp(start + 20);
+        IReactive.LogRecord memory first = _syncAt(300); // window ends: the benchmark is 690, not 300
+        _assertLastExit(first, 690, IWingmanExecutor.ExitKind.StopLoss);
+        vm.warp(start + 40);
+        IReactive.LogRecord memory second = _syncAt(300); // 300 stood through a whole window
+        _assertLastExit(second, 300, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// Someone buys inside the window: its highest price goes up with them, and the trade before the window ends
+    /// (520) is not the benchmark.
+    function test_stopLoss_buyInsideTheWindowRaisesTheBenchmark() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = vm.getBlockTimestamp();
+        _syncAt(500); // crosses: requested against 1000
+        vm.warp(start + 10);
+        _syncAt(650);
+        vm.warp(start + 15);
+        _syncAt(520);
+        vm.warp(start + 20);
+        IReactive.LogRecord memory log = _syncAt(550);
+        assertEq(executor.exitCalls(), 2);
+        _assertLastExit(log, 650, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// A real crash that stays down: blocked once against the price before it, then sold against the crash's own
+    /// prices once a window of them has passed.
+    function test_stopLoss_realCrash_followsAfterAWindow() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = vm.getBlockTimestamp();
+        IReactive.LogRecord memory crash = _syncAt(300);
+        _assertLastExit(crash, 1000, IWingmanExecutor.ExitKind.StopLoss);
+        vm.warp(start + 5);
+        _syncAt(310);
+        vm.warp(start + 12);
+        _syncAt(300);
+        vm.warp(start + 21);
+        IReactive.LogRecord memory later = _syncAt(290);
+        assertEq(executor.exitCalls(), 2);
+        _assertLastExit(later, 310, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// Back above the line clears the window: the next crossing starts from the price just before it.
+    function test_stopLoss_backAboveTheLine_startsOver() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = vm.getBlockTimestamp();
+        _syncAt(690);
+        vm.warp(start + 5);
+        _syncAt(800);
+        vm.warp(start + 30);
+        IReactive.LogRecord memory log = _syncAt(690);
+        assertEq(executor.exitCalls(), 2);
+        _assertLastExit(log, 800, IWingmanExecutor.ExitKind.StopLoss);
+    }
+
+    /// The window moves on every Sync, not only when a request is sent: here it ends at +30 while the stop loss is
+    /// cooling down. A window that only moved with requests would give 400 (the highest of +10 to +40) at +40.
+    function test_stopLoss_windowRollsWhileTheStopLossCoolsDown() public {
+        _openAt(1000, _line(1500), _line(700));
+        uint256 start = vm.getBlockTimestamp();
+        _syncAt(690);
+        _syncAt(1000); // the dip and buy-back
+        vm.warp(start + 10);
+        _syncAt(300); // crosses: window opens, the cooldown holds the request
+        vm.warp(start + 20);
+        IReactive.LogRecord memory first = _syncAt(310);
+        _assertLastExit(first, 1000, IWingmanExecutor.ExitKind.StopLoss);
+        vm.warp(start + 30);
+        _syncAt(300); // the window from +10 ends here: the benchmark becomes 310
+        vm.warp(start + 35);
+        _syncAt(400);
+        assertEq(executor.exitCalls(), 2, "cooling down until +40");
+        vm.warp(start + 40);
+        IReactive.LogRecord memory second = _syncAt(290);
+        assertEq(executor.exitCalls(), 3);
+        _assertLastExit(second, 310, IWingmanExecutor.ExitKind.StopLoss);
     }
 
     // ---------------------------------------------------------------- following and untracking
@@ -1068,7 +1174,10 @@ contract WingmanReactiveTest is ReactiveTest {
             tracked.leaderExitAt,
             tracked.takeProfitPrice,
             tracked.stopLossPrice,
-            tracked.leaderExit
+            tracked.leaderExit,
+            tracked.stopLossBench,
+            tracked.windowMax,
+            tracked.windowEndsAt
         ) = reactive.trackedOf(pool_);
     }
 

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Wingman: two chevrons in formation make the W. Lime: Reactive decides; blue: the executor acts on Base. -->
+  <rect width="512" height="512" fill="#131313"/>
+  <g fill="none" stroke-width="58" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 84 150 L 178 372 L 272 150" stroke="#c9f24d"/>
+    <path d="M 240 150 L 334 372 L 428 150" stroke="#5b9dff" opacity="0.96"/>
+  </g>
+</svg>

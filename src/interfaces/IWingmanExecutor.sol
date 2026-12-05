@@ -27,14 +27,17 @@ interface IWingmanExecutor {
         StopLoss // the pool's price fell to the position's stop-loss price
     }
 
-    /// @notice A request to sell one whole position, as WingmanReactive saw the pool when it asked.
+    /// @notice A request to sell one whole position, with the benchmark WingmanReactive chose for it.
     struct Exit {
         bytes32 eventId; // keccak256(abi.encode(log)) of the LogRecord that triggered the exit; handled once
         bytes32 txHash; // origin transaction (LogRecord.txHash)
         uint256 logIndex;
         address token; // the position to sell
-        uint112 reserve0; // the pool's reserves as WingmanReactive last recorded them, in the pool's order as in
-        uint112 reserve1; // Sync: the benchmark for the least WETH the sale may bring
+        // The benchmark for the least WETH the sale may bring, as reserves in the pool's order (as in Sync): for
+        // LeaderExit, the pool as estimated after the leader's own sale; for StopLoss, the price the stop-loss rule
+        // holds; for TakeProfit, the Sync that set it off (a take profit has no floor, so it is not used).
+        uint112 reserve0;
+        uint112 reserve1;
         ExitKind kind;
     }
 
@@ -56,7 +59,8 @@ interface IWingmanExecutor {
         PriceDrift,
         Exited,
         NoPosition,
-        ExitSlippage
+        ExitSlippage,
+        TriggerNotMet // a take profit or stop loss whose line the pool's price no longer meets when the callback lands
     }
 
     /// @notice Emitted by every callback, whatever happened.
@@ -85,7 +89,8 @@ interface IWingmanExecutor {
     ///         `callbackSender`; the executor accepts calls only from the proxy and only with that sender.
     function onLeaderSwap(address callbackSender, LeaderSwap calldata swap) external;
 
-    /// @notice Callback asking to sell a whole position. As with onLeaderSwap, the callback proxy puts WingmanReactive's
+    /// @notice Callback asking to sell a whole position: the leader moved the token out, or the pool's price reached
+    ///         the take-profit or stop-loss line. As with onLeaderSwap, the callback proxy puts WingmanReactive's
     ///         address in `callbackSender`, and the executor accepts calls only from the proxy and only with that
     ///         sender.
     function onExit(address callbackSender, Exit calldata exit) external;

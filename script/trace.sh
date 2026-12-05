@@ -32,7 +32,7 @@ BASESCAN=https://sepolia.basescan.org/tx/
 REACTSCAN=https://lasna.reactscan.net/tx/
 # IWingmanExecutor.Status, in order; the enum only grows at the end.
 STATUS_NAMES=(Bought Duplicate NotFactoryPool NotWethPool NotLaunched NotBuy LeaderTooSmall LeaderSold Holding
-  MaxPositions DailyCap NoFunds PriceDrift Exited NoPosition ExitSlippage)
+  MaxPositions DailyCap NoFunds PriceDrift Exited NoPosition ExitSlippage TriggerNotMet)
 
 usage() {
   sed -n 's/^#   //p' "${BASH_SOURCE[0]}" >&2

@@ -30,15 +30,18 @@ library DemoConfig {
     ///      than the leader, and 1000 leaves 500+ bps for one more small trade landing first. A leader buy of 10% of
     ///      the pool (about 1200 bps) is refused as PriceDrift.
     uint256 internal constant MAX_DRIFT_BPS = 1000;
-    /// @dev From test_demoNumbers_exitSlippageDefaultCoversFourTimesTheLeader: a leader who bought four demo buys and
-    ///      dumps them at once leaves our exit about 1700 bps below WingmanReactive's benchmark (the demo's single buy,
-    ///      about 480). Rounded up to the next 1000. Wide on purpose: the leader's own dump is not in the benchmark,
-    ///      and testnet pools are shallow.
+    /// @dev The floor of a leader exit or stop loss. The leader's own sale is already in a leader exit's benchmark
+    ///      (test_demoNumbers_fourTimesDumpIsFollowedAgainstTheEstimate: even a four-times dump leaves no shortfall), so
+    ///      all 20% is room for other traders in the seconds before the callback lands, on shallow testnet pools (as
+    ///      MAX_DRIFT_BPS). Lower narrows what a sandwich can take, at the cost of more exits waiting for a retry;
+    ///      10,000 always sells.
     uint256 internal constant EXIT_SLIPPAGE_BPS = 2000;
-    /// @dev Take profit at +50% and stop loss at -30% of our average price. Provisional: the take-profit and stop-loss
-    ///      step tunes them to its demo.
+    /// @dev Take profit at +50% and stop loss at -30% of our average price.
     uint256 internal constant TAKE_PROFIT_BPS = 5000;
     uint256 internal constant STOP_LOSS_BPS = 3000;
+    /// @dev The market's buy in step 08. From test_demoNumbers_pumpCrossesTheTakeProfit: after the demo copy it lifts
+    ///      the price to about 1.68 times our average, past the +50% take profit.
+    uint256 internal constant PUMP_ETH = 0.0003 ether;
 
     // Fees: (gas used + extraGas) * max(tx.gasprice, basefee) * coefficient / 1000, charged even on failure
     // (CallbackProxy._callback and SystemContract.trigger in system-smart-contracts; dev.reactive.network/economy).

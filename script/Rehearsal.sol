@@ -22,7 +22,7 @@ library Rehearsal {
 
     /// @dev Names in the order of IWingmanExecutor.Status, which only grows at the end.
     function statusName(IWingmanExecutor.Status status) internal pure returns (string memory) {
-        string[16] memory names = [
+        string[17] memory names = [
             "Bought",
             "Duplicate",
             "NotFactoryPool",
@@ -38,7 +38,8 @@ library Rehearsal {
             "PriceDrift",
             "Exited",
             "NoPosition",
-            "ExitSlippage"
+            "ExitSlippage",
+            "TriggerNotMet"
         ];
         return names[uint8(status)];
     }

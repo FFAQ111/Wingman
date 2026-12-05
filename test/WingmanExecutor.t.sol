@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.29;
 
-import { Test, Vm, console2 } from "forge-std/Test.sol";
+import { StdStorage, Test, Vm, console2, stdStorage } from "forge-std/Test.sol";
 import { IERC20 } from "forge-std/interfaces/IERC20.sol";
 import { AbstractCallback } from "@reactive/src/base/AbstractCallback.sol";
 import { AbstractPayer } from "@reactive/src/base/AbstractPayer.sol";
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { DemoConfig } from "../script/DemoConfig.sol";
 import { WingmanExecutor } from "../src/WingmanExecutor.sol";
+import { PoolPrice } from "../src/libraries/PoolPrice.sol";
 import { Launchpad } from "../src/demo/Launchpad.sol";
 import { MemeToken } from "../src/demo/MemeToken.sol";
 import { V2Factory } from "../src/demo/V2Factory.sol";
@@ -22,6 +23,8 @@ import { WETH } from "./mocks/WETH.sol";
 /// @notice WingmanExecutor's copy-buy callback, called the way the callback proxy calls it. The pools are the real
 ///         demo market, so every check runs against real V2 state.
 contract WingmanExecutorTest is Test {
+    using stdStorage for StdStorage;
+
     uint256 internal constant POOL_ETH = 1 ether;
     uint256 internal constant LEADER_BUY = 0.01 ether;
 
@@ -500,17 +503,163 @@ contract WingmanExecutorTest is Test {
         _assertStatus(_deliver(_leaderBuys(token, LEADER_BUY)), IWingmanExecutor.Status.Bought);
     }
 
-    /// @dev The demo's real numbers: the leader sells everything right after our copy, so our exit gets less than at
-    ///      the reserves WingmanReactive recorded (those after our buy) by about the leader's own sell.
+    // ---------------------------------------------------------------- take profit and stop loss
+
+    /// @dev On arrival a take profit only needs the price still at its line: no floor, so a benchmark far above the
+    ///      pool's price does not stop it.
+    function test_exit_takeProfitAboveTheLine_sellsWithoutAFloor() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        _pump(token, 0.3 ether);
+        uint256 tokens = _held(token);
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pool, token);
+        uint256 expectedOut = _v2AmountOut(tokens, tokenReserve, wethReserve);
+        uint256 followerWeth = weth.balanceOf(follower);
+        IWingmanExecutor.Exit memory exit = _exitAs(IWingmanExecutor.ExitKind.TakeProfit, token, pool);
+        if (address(weth) < token) exit.reserve0 *= 10;
+        else exit.reserve1 *= 10;
+
+        _assertStatus(_deliverExit(exit), IWingmanExecutor.Status.Exited);
+        assertEq(weth.balanceOf(follower), followerWeth + expectedOut, "the pool pays the owner");
+        assertEq(_held(token), 0);
+    }
+
+    /// @dev The price fell back under the line before the callback landed: nothing is sold, and a later take profit
+    ///      can still sell.
+    function test_exit_takeProfitBelowTheLine_isTriggerNotMet() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        uint256 tokens = _held(token);
+        uint256 followerWeth = weth.balanceOf(follower);
+
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.TakeProfit, token, pool)),
+            IWingmanExecutor.Status.TriggerNotMet
+        );
+        assertEq(_held(token), tokens, "the position stays");
+        assertEq(executor.openPositions(), 1);
+        assertEq(weth.balanceOf(follower), followerWeth, "nothing sold");
+
+        _pump(token, 0.3 ether);
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.TakeProfit, token, pool)), IWingmanExecutor.Status.Exited
+        );
+    }
+
+    /// @dev A price exactly at the take-profit line has reached it (PoolPrice.atOrAbove), as WingmanReactive judges
+    ///      it. No trade lands exactly on a line, so the line is written into the position instead.
+    function test_exit_takeProfitExactlyAtTheLine_sells() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        _setTakeProfitPrice(token, _spotNow(pool, token));
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.TakeProfit, token, pool)), IWingmanExecutor.Status.Exited
+        );
+
+        (address other, address otherPool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(other, LEADER_BUY));
+        _setTakeProfitPrice(other, _spotNow(otherPool, other) + 1);
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.TakeProfit, other, otherPool)),
+            IWingmanExecutor.Status.TriggerNotMet
+        );
+    }
+
+    /// @dev Under the stop-loss line, the sale only has to clear the floor from the payload's benchmark.
+    function test_exit_stopLossBelowTheLine_sellsWithinTheFloor() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        _dump(token, 5e26);
+        uint256 tokens = _held(token);
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pool, token);
+        uint256 expectedOut = _v2AmountOut(tokens, tokenReserve, wethReserve);
+        uint256 followerWeth = weth.balanceOf(follower);
+
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.StopLoss, token, pool)), IWingmanExecutor.Status.Exited
+        );
+        assertEq(weth.balanceOf(follower), followerWeth + expectedOut, "the pool pays the owner");
+    }
+
+    /// @dev A stop loss whose benchmark is the price before a deep dump: the sale is far below the floor, so nothing
+    ///      is sold. This is what stops a dump that did not stand from filling a stop loss.
+    function test_exit_stopLossBelowTheFloor_isExitSlippage() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        IWingmanExecutor.Exit memory beforeDump = _exitAs(IWingmanExecutor.ExitKind.StopLoss, token, pool);
+        _dump(token, 5e26);
+        uint256 tokens = _held(token);
+        uint256 followerWeth = weth.balanceOf(follower);
+
+        _assertStatus(_deliverExit(beforeDump), IWingmanExecutor.Status.ExitSlippage);
+        assertEq(_held(token), tokens, "the position stays");
+        assertEq(weth.balanceOf(follower), followerWeth, "nothing sold");
+    }
+
+    /// @dev The price climbed back over the stop-loss line before the callback landed: nothing is sold.
+    function test_exit_stopLossAboveTheLine_isTriggerNotMet() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        uint256 tokens = _held(token);
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.StopLoss, token, pool)),
+            IWingmanExecutor.Status.TriggerNotMet
+        );
+        assertEq(_held(token), tokens, "the position stays");
+    }
+
+    /// @dev The most pessimistic leader-exit estimate (1 wei of WETH against a full uint112 of tokens) rounds the
+    ///      benchmark to zero: no floor, the same as exitSlippageBps at 100%. It must sell, not refuse.
+    function test_exit_benchmarkRoundingToZero_stillSells() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        IWingmanExecutor.Exit memory exit = _exitAt(token, pool);
+        (exit.reserve0, exit.reserve1) =
+            PoolPrice.inPoolOrder(1, type(uint112).max, PoolPrice.wethIsToken0(address(weth), token));
+
+        _assertStatus(_deliverExit(exit), IWingmanExecutor.Status.Exited);
+        assertEq(_held(token), 0);
+    }
+
+    /// @dev WingmanReactive never sends a benchmark with an empty side; one that does is refused rather than read as
+    ///      "no floor".
+    function test_exit_oneReserveZero_isExitSlippage() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        IWingmanExecutor.Exit memory exit = _exitAt(token, pool);
+        if (address(weth) < token) exit.reserve0 = 0;
+        else exit.reserve1 = 0;
+
+        _assertStatus(_deliverExit(exit), IWingmanExecutor.Status.ExitSlippage);
+        assertGt(_held(token), 0, "the position stays");
+    }
+
+    /// @dev Where DemoConfig.PUMP_ETH comes from: after the demo copy, the market's buy of PUMP_ETH lifts the price
+    ///      past the +50% take profit, and the copy comes back with a profit (the spec estimates 0.0000327 WETH).
+    function test_demoNumbers_pumpCrossesTheTakeProfit() public {
+        _setLimits(_demoLimits());
+        (address token, address pool) = _launch(DemoConfig.POOL_ETH);
+        _assertStatus(_deliver(_leaderBuys(token, DemoConfig.LEADER_BUY)), IWingmanExecutor.Status.Bought);
+        _pump(token, DemoConfig.PUMP_ETH);
+        uint256 followerWeth = weth.balanceOf(follower);
+
+        _assertStatus(
+            _deliverExit(_exitAs(IWingmanExecutor.ExitKind.TakeProfit, token, pool)), IWingmanExecutor.Status.Exited
+        );
+        uint256 back = weth.balanceOf(follower) - followerWeth;
+        console2.log("demo take profit, WETH back for the copy:", back);
+        assertGt(back, DemoConfig.MAX_PER_TRADE * 3 / 2, "more than +50% on the copy");
+    }
+
+    /// @dev The demo's real numbers: the leader sells everything right after our copy. The benchmark is
+    ///      WingmanReactive's estimate of the pool after the leader's own sale, so the exit gets at least that.
     function test_demoNumbers_leaderExitIsFollowed() public {
         _setLimits(_demoLimits());
         (address token, address pool) = _launch(DemoConfig.POOL_ETH);
         _assertStatus(_deliver(_leaderBuys(token, DemoConfig.LEADER_BUY)), IWingmanExecutor.Status.Bought);
-        IWingmanExecutor.Exit memory exit = _exitAt(token, pool);
-        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pool, token);
-        uint256 benchOut = _v2AmountOut(_held(token), tokenReserve, wethReserve);
+        IWingmanExecutor.Exit memory exit = _leaderExitEstimate(token, pool);
+        uint256 benchOut = _benchOut(exit, token);
         _leaderSellsAll(token);
-        uint256 snapshot = vm.snapshotState();
         uint256 followerWeth = weth.balanceOf(follower);
 
         vm.expectEmit(address(executor));
@@ -520,37 +669,32 @@ contract WingmanExecutorTest is Test {
         executor.onExit(reactive, exit);
         console2.log("demo exit callback gas:", gasBefore - gasleft());
 
-        uint256 slippageBps = (benchOut - (weth.balanceOf(follower) - followerWeth)) * 10_000 / benchOut;
-        console2.log("demo exit slippage bps:", slippageBps);
-        assertLt(slippageBps, DemoConfig.EXIT_SLIPPAGE_BPS);
-
-        vm.revertToState(snapshot);
-        WingmanExecutor.Limits memory tight = _demoLimits();
-        tight.exitSlippageBps = slippageBps - 100;
-        _setLimits(tight);
-        _assertStatus(_deliverExit(exit), IWingmanExecutor.Status.ExitSlippage);
+        assertGe(weth.balanceOf(follower) - followerWeth, benchOut, "at least the estimate after the leader's sale");
     }
 
-    /// @dev Where DemoConfig.EXIT_SLIPPAGE_BPS comes from: the leader makes four demo-sized buys in all (we copy the
-    ///      first; the others would be Holding) and dumps them at once. The default follows that exit too: this case's
-    ///      shortfall, rounded up to the next 1000 bps.
-    function test_demoNumbers_exitSlippageDefaultCoversFourTimesTheLeader() public {
+    /// @dev A leader who bought four demo-sized buys (we copy the first; the others would be Holding) dumps them at
+    ///      once. Against the estimate after that sale the exit goes through; against the reserves before it (the
+    ///      benchmark before this design), the leader's own dump would block it even at a 10% limit.
+    function test_demoNumbers_fourTimesDumpIsFollowedAgainstTheEstimate() public {
         _setLimits(_demoLimits());
         (address token, address pool) = _launch(DemoConfig.POOL_ETH);
         _assertStatus(_deliver(_leaderBuys(token, DemoConfig.LEADER_BUY)), IWingmanExecutor.Status.Bought);
         for (uint256 i; i < 3; ++i) {
             _leaderBuys(token, DemoConfig.LEADER_BUY);
         }
-        IWingmanExecutor.Exit memory exit = _exitAt(token, pool);
-        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pool, token);
-        uint256 benchOut = _v2AmountOut(_held(token), tokenReserve, wethReserve);
-        _leaderSellsAll(token);
-        uint256 followerWeth = weth.balanceOf(follower);
+        IWingmanExecutor.Exit memory estimate = _leaderExitEstimate(token, pool);
+        IWingmanExecutor.Exit memory beforeSale = _exitAt(token, pool);
+        uint256 snapshot = vm.snapshotState();
 
-        _assertStatus(_deliverExit(exit), IWingmanExecutor.Status.Exited);
-        uint256 slippageBps = (benchOut - (weth.balanceOf(follower) - followerWeth)) * 10_000 / benchOut;
-        console2.log("4x leader dump slippage bps:", slippageBps);
-        assertEq(DemoConfig.EXIT_SLIPPAGE_BPS, (slippageBps / 1000 + 1) * 1000, "this case rounded up");
+        _leaderSellsAll(token);
+        _assertStatus(_deliverExit(estimate), IWingmanExecutor.Status.Exited);
+
+        vm.revertToState(snapshot);
+        WingmanExecutor.Limits memory limits = _demoLimits();
+        limits.exitSlippageBps = 1000;
+        _setLimits(limits);
+        _leaderSellsAll(token);
+        _assertStatus(_deliverExit(beforeSale), IWingmanExecutor.Status.ExitSlippage);
     }
 
     // ---------------------------------------------------------------- manual close
@@ -862,9 +1006,18 @@ contract WingmanExecutorTest is Test {
         return _handledStatus(vm.getRecordedLogs());
     }
 
-    /// @dev An exit of `token` as WingmanReactive would send it when the leader moves the token out: its own eventId,
-    ///      txHash and logIndex, and the pool's current reserves as the benchmark WingmanReactive recorded.
+    /// @dev A leader exit of `token` with its own eventId, txHash and logIndex, and the pool's current reserves as the
+    ///      benchmark.
     function _exitAt(address token, address pool) internal returns (IWingmanExecutor.Exit memory) {
+        return _exitAs(IWingmanExecutor.ExitKind.LeaderExit, token, pool);
+    }
+
+    /// @dev An exit of `kind` with its own eventId, txHash and logIndex, and the pool's current reserves as the
+    ///      benchmark (for a take profit or stop loss, as if the Sync that set it off had just landed).
+    function _exitAs(IWingmanExecutor.ExitKind kind, address token, address pool)
+        internal
+        returns (IWingmanExecutor.Exit memory)
+    {
         ++nonce;
         (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pool).getReserves();
         return IWingmanExecutor.Exit({
@@ -874,8 +1027,56 @@ contract WingmanExecutorTest is Test {
             token: token,
             reserve0: reserve0,
             reserve1: reserve1,
-            kind: IWingmanExecutor.ExitKind.LeaderExit
+            kind: kind
         });
+    }
+
+    /// @dev The leader exit WingmanReactive sends when the leader moves its whole balance out: the benchmark is the
+    ///      pool after that sale, estimated with PoolPrice.afterSale from the reserves now.
+    function _leaderExitEstimate(address token, address pool) internal returns (IWingmanExecutor.Exit memory exit) {
+        exit = _exitAt(token, pool);
+        bool wethIs0 = PoolPrice.wethIsToken0(address(weth), token);
+        (uint256 wethReserve, uint256 tokenReserve) = PoolPrice.sides(exit.reserve0, exit.reserve1, wethIs0);
+        (uint112 wethAfter, uint112 tokenAfter) =
+            PoolPrice.afterSale(uint112(wethReserve), uint112(tokenReserve), IERC20(token).balanceOf(leader));
+        (exit.reserve0, exit.reserve1) = PoolPrice.inPoolOrder(wethAfter, tokenAfter, wethIs0);
+    }
+
+    /// @dev What selling the whole position would bring at the exit's benchmark, as the executor computes it.
+    function _benchOut(IWingmanExecutor.Exit memory exit, address token) internal view returns (uint256) {
+        (uint256 wethBench, uint256 tokenBench) =
+            PoolPrice.sides(exit.reserve0, exit.reserve1, PoolPrice.wethIsToken0(address(weth), token));
+        return _v2AmountOut(_held(token), tokenBench, wethBench);
+    }
+
+    /// @dev Someone buys `token` for `eth`, lifting its price.
+    function _pump(address token, uint256 eth) internal {
+        hoax(market, eth);
+        router.buy{ value: eth }(token, 0);
+    }
+
+    /// @dev Someone sells `tokens` of `token` (dealt to them), dropping its price.
+    function _dump(address token, uint256 tokens) internal {
+        deal(token, market, tokens);
+        vm.startPrank(market);
+        IERC20(token).approve(address(router), tokens);
+        router.sell(token, 0);
+        vm.stopPrank();
+    }
+
+    /// @dev The pool's price now, as both WingmanReactive and the executor compute it.
+    function _spotNow(address pool, address token) internal view returns (uint256) {
+        (uint256 tokenReserve, uint256 wethReserve) = _reserves(pool, token);
+        return PoolPrice.spot(wethReserve, tokenReserve);
+    }
+
+    /// @dev Writes the position's take-profit price (the second word of positionOf).
+    function _setTakeProfitPrice(address token, uint256 price) internal {
+        stdstore.target(address(executor))
+            .sig(executor.positionOf.selector)
+            .with_key(token)
+            .depth(1)
+            .checked_write(price);
     }
 
     /// @dev Delivers the exit the way the callback proxy does and returns the status in CallbackHandled.

@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wingman monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #131313; --card: #1d1d1d; --line: #303030; --text: #f2f0eb; --dim: #9a968d;
+    --base: #5b9dff; --base-bg: #101c30; --rn: #c9f24d; --rn-bg: #1c2408;
+    --good: #3ecf73; --bad: #ff6b5e; --warn: #f2b84b;
+    --sans: "Bricolage Grotesque", "Inter", sans-serif; --mono: "DM Mono", "JetBrains Mono", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { background: var(--bg); overflow: hidden; }
+  a { color: inherit; }
+  /* Laid out for 1920x1080 (the demo video records it at that size) and zoomed to fit other windows. */
+  #app { width: 1920px; height: 1080px; padding: 32px 44px; color: var(--text); font-family: var(--sans); font-size: 22px; }
+
+  header { display: flex; align-items: center; gap: 24px; margin-bottom: 22px; }
+  .logo { font-weight: 800; font-size: 52px; letter-spacing: -.03em; }
+  .pill { display: flex; align-items: center; gap: 10px; background: var(--rn); color: #111; font-weight: 600; padding: 8px 20px; border-radius: 99px; font-size: 21px; }
+  .pill i { width: 11px; height: 11px; border-radius: 50%; background: #111; }
+  .pill.bad { background: var(--bad); }
+  .pill.unknown { background: var(--line); color: var(--dim); }
+  .pill.unknown i { background: var(--dim); }
+  .hd { color: var(--dim); font-family: var(--mono); font-size: 19px; white-space: nowrap; }
+  .hd b, .hd a { color: var(--text); font-weight: 400; text-decoration: none; }
+  .hd.r { margin-left: auto; text-align: right; line-height: 1.5; }
+  .stale { color: var(--warn); }
+
+  .lanes { display: grid; grid-template-columns: 1fr 1fr 1fr; }
+  .lane-h { padding: 16px 24px; font-weight: 800; font-size: 26px; display: flex; align-items: baseline; gap: 12px; }
+  .lane-h small { font-family: var(--mono); font-weight: 400; font-size: 17px; opacity: .8; }
+  .l1, .l3 { background: var(--base-bg); color: var(--base); }
+  .l2 { background: var(--rn-bg); color: var(--rn); }
+  .l1 { border-radius: 14px 0 0 0; } .l3 { border-radius: 0 14px 0 0; }
+  .n { display: inline-flex; width: 32px; height: 32px; border-radius: 50%; border: 2px solid; align-items: center; justify-content: center; font-size: 18px; align-self: center; }
+
+  #flows > :last-child { border-radius: 0 0 14px 14px; }
+  .flow { display: grid; grid-template-columns: 1fr 1fr 1fr; background: var(--card); border-top: 1px solid var(--line); }
+  .flow > div { padding: 25px 24px; position: relative; min-width: 0; }
+  .flow > div + div::before { content: "→"; position: absolute; left: -13px; top: 50%; transform: translateY(-50%); width: 26px; height: 26px; border-radius: 50%; background: var(--bg); color: var(--dim); font-size: 17px; display: flex; align-items: center; justify-content: center; }
+  .c1, .c3 { border-left: 3px solid var(--base); } .c2 { border-left: 3px solid var(--rn); }
+  .what { font-weight: 600; font-size: 28px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { font-family: var(--mono); font-size: 19px; color: var(--dim); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta a { text-decoration: underline; text-underline-offset: 3px; }
+  .c1 .meta a, .c3 .meta a { color: var(--base); } .c2 .meta a { color: var(--rn); }
+  .wait .what { color: var(--dim); font-weight: 400; }
+  .st { display: inline-block; font-family: var(--mono); font-size: 17px; font-weight: 500; padding: 2px 10px; border-radius: 6px; background: #17351f; color: var(--good); margin-left: 10px; vertical-align: 3px; }
+  .st.skip { background: #3a2f17; color: var(--warn); }
+  .up { color: var(--good); } .down { color: var(--bad); }
+  .empty { background: var(--card); padding: 30px 24px; color: var(--dim); font-size: 26px; border-top: 1px solid var(--line); }
+  .dots::after { content: ""; animation: dots 1.5s steps(4) infinite; }
+  @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
+  @keyframes enter { from { opacity: 0; transform: translateY(-16px); } to { opacity: 1; transform: none; } }
+  @keyframes lit { from { background: #22344f; } to { background: transparent; } }
+  .flow.fresh { animation: enter .7s ease-out; }
+  .flow > div.lit { animation: lit 3s ease-out; }
+
+  .bottom { display: grid; grid-template-columns: 1.55fr 1fr; gap: 22px; margin-top: 26px; }
+  .card { background: var(--card); border-radius: 14px; padding: 22px 28px; height: 376px; }
+  .k { font-family: var(--mono); font-size: 16px; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); }
+  .pos-head { display: flex; align-items: baseline; gap: 18px; margin-top: 6px; }
+  .sym { font-weight: 800; font-size: 54px; letter-spacing: -.02em; max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sym.none { color: var(--dim); }
+  .addr { font-family: var(--mono); font-size: 18px; color: var(--dim); white-space: nowrap; }
+  .addr a { text-decoration: none; }
+  .pct { margin-left: auto; font-weight: 800; font-size: 54px; white-space: nowrap; }
+  .pct small { font-size: 19px; font-weight: 400; color: var(--dim); }
+  .gauge { position: relative; height: 150px; margin: 24px 8px 0; }
+  .track { position: absolute; top: 46px; left: 0; right: 0; height: 18px; border-radius: 9px; background: linear-gradient(90deg, var(--bad) 0 10%, #3a3a3a 10% 90%, var(--good) 90% 100%); }
+  .now { position: absolute; top: 34px; width: 10px; height: 42px; margin-left: -5px; background: var(--text); border-radius: 5px; border: 2px solid var(--card); box-sizing: content-box; }
+  .now-l { position: absolute; top: 2px; transform: translateX(-50%); font-family: var(--mono); font-size: 19px; white-space: nowrap; }
+  .entry { position: absolute; top: 46px; width: 2px; height: 18px; background: var(--dim); }
+  .g-l { position: absolute; top: 74px; font-size: 19px; white-space: nowrap; line-height: 1.3; }
+  .g-l b { font-size: 23px; }
+  .facts { display: flex; gap: 40px; font-family: var(--mono); font-size: 20px; color: var(--dim); margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--line); white-space: nowrap; }
+  .facts b { color: var(--text); font-weight: 500; }
+  .last { font-size: 26px; line-height: 1.45; margin: 26px 0 30px; color: var(--dim); }
+  .last b { color: var(--text); font-weight: 600; }
+  .health { display: grid; grid-template-columns: 1fr 1fr; gap: 40px 28px; margin-top: 24px; }
+  .health .v { font-weight: 800; font-size: 40px; white-space: nowrap; }
+  .health .v small { font-size: 18px; font-weight: 400; color: var(--dim); }
+  .health .v.bad { color: var(--bad); }
+  .health .s { font-size: 18px; margin-top: 6px; color: var(--dim); font-family: var(--mono); white-space: nowrap; }
+  .health .ok { color: var(--good); } .health .no { color: var(--bad); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="logo">Wingman</div>
+    <div class="pill unknown" id="pill"><i></i><span>Connecting</span></div>
+    <div class="hd" id="who"></div>
+    <div class="hd r" id="clock"></div>
+  </header>
+  <div class="lanes">
+    <div class="lane-h l1"><span class="n">1</span>Something happens <small>Base Sepolia</small></div>
+    <div class="lane-h l2"><span class="n">2</span>Reactive decides <small>Reactive Lasna</small></div>
+    <div class="lane-h l3"><span class="n">3</span>Your executor acts <small>Base Sepolia</small></div>
+  </div>
+  <div id="flows"><div class="empty"><span class="dots">Reading Base Sepolia and Reactive Lasna</span></div></div>
+  <div class="bottom">
+    <section class="card" id="holding"><div class="k">Holding now</div></section>
+    <section class="card"><div class="k">Can it keep going?</div><div class="health" id="health"></div></section>
+  </div>
+</div>
+<script>
+'use strict';
+// Wingman monitor: a read-only view of one Wingman deployment. The browser reads the public RPCs of Base Sepolia and
+// Reactive Lasna directly, and Blockscout for the executor's older events: no wallet, no server, no API key.
+// It shows the final deployment of 2026-12-05 by default; ?reactive=0x…&executor=0x… point it at another one.
+
+const qs = new URLSearchParams(location.search);
+const C = {
+  base: 'https://sepolia.base.org',
+  lasna: 'https://lasna-rpc.rnk.dev/',
+  blockscout: 'https://base-sepolia.blockscout.com/api/v2',
+  baseTx: 'https://sepolia.basescan.org/tx/',
+  baseAddress: 'https://sepolia.basescan.org/address/',
+  lasnaTx: 'https://lasna.reactscan.net/tx/',
+  reactive: (qs.get('reactive') || '0x90e3149934d36858fc3d186276c35bea0d24891e').toLowerCase(),
+  executor: (qs.get('executor') || '0xf093459ec4ebe17f301d44c184fc6687dff9490a').toLowerCase(),
+  // As in script/Config.sol.
+  system: '0x8888888888888888888888888888888888888888', // Reactive system contract on Lasna
+  proxy: '0x476f44b11f5c942c58f4c8e3d0300e5710743585', // Reactive callback proxy on Base Sepolia
+  weth: '0x4200000000000000000000000000000000000006', // WETH9 predeploy on Base Sepolia
+  chainId: 84532n,
+  rows: Number(qs.get('rows')) || 4,
+};
+// Public RPCs cap eth_getLogs ranges (see script/trace.sh): sepolia.base.org at 200 blocks, Lasna's nodes well above 10,000.
+const BASE_LOG_RANGE = 200, LASNA_LOG_RANGE = 10000;
+
+// Function selectors (cast sig) and event topics (cast sig-event).
+const SEL = {
+  following: '0x1d94dff1', // following()
+  leader: '0x76e2acfa', // LEADER()
+  executor: '0xc34c08e5', // executor()
+  debt: '0x9b6c56ec', // debt(address)
+  owner: '0x117803e3', // OWNER()
+  feeBps: '0xbf333f2c', // FEE_BPS()
+  limits: '0x860aefcf', // limits()
+  positionOf: '0xfd2d39c5', // positionOf(address)
+  openPositions: '0xcc35b490', // openPositions()
+  spentDay: '0xbcc69a10', // spentDay()
+  spentToday: '0xf059cf2b', // spentToday()
+  callbackSender: '0x1dc18e11', // _CALLBACK_SENDER()
+  balanceOf: '0x70a08231', // balanceOf(address)
+  allowance: '0xdd62ed3e', // allowance(address,address)
+  symbol: '0x95d89b41', // symbol()
+  getReserves: '0x0902f1ac', // getReserves()
+};
+const PAYLOAD = {
+  swap: '34c2d53d', // onLeaderSwap(address,(bytes32,bytes32,uint256,address,address,uint256,uint256,uint256,uint256))
+  exit: 'd5f210d8', // onExit(address,(bytes32,bytes32,uint256,address,uint112,uint112,uint8))
+};
+const TOPIC = {
+  callbackRequest: '0xef94dbc611c4b95bf4b8ba34b413972180c2faf26fbb480befacedd83e07b133', // CallbackRequest(uint256,address,address,uint8,bytes)
+  callbackHandled: '0x1fd7c7bbc2b64216798b75dcb660f9a24bd781f70b9922828ed4a076d05a46a6', // CallbackHandled(bytes32,bytes32,uint256,uint8)
+  positionOpened: '0x51a9dfee8fb71e75ff894c9efb3eb56d74b28e983c85eb30c1fc825b066a1722', // PositionOpened(address,address,uint256,uint256,uint112,uint112,uint256,uint256)
+  positionClosed: '0xd4c9b0490ba05aa750675b65fe1802b11692a700574310d45b4feae11f529eef', // PositionClosed(address,address,uint256,uint256)
+  swap: '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822', // Swap(address,uint256,uint256,uint256,uint256,address)
+  transfer: '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef', // Transfer(address,address,uint256)
+  sync: '0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1', // Sync(uint112,uint112)
+};
+// IWingmanExecutor.Status in order (the enum only grows at the end), and why each one skipped the trade.
+const STATUS = ['Bought', 'Duplicate', 'NotFactoryPool', 'NotWethPool', 'NotLaunched', 'NotBuy', 'LeaderTooSmall',
+  'LeaderSold', 'Holding', 'MaxPositions', 'DailyCap', 'NoFunds', 'PriceDrift', 'Exited', 'NoPosition', 'ExitSlippage',
+  'TriggerNotMet'];
+const BOUGHT = 0, EXITED = 13;
+const WHY = ['', 'already handled', 'not a factory pool', 'not a WETH pool', 'not from the launchpad', 'not a buy',
+  "the leader's buy is too small", 'the leader already sold', 'already holding it', 'every slot is full',
+  'daily cap reached', 'not enough WETH or allowance', 'the price ran away', '', 'nothing left to sell',
+  'the price is under the floor', 'the price is back across the line'];
+const Q112 = 1n << 112n;
+
+// ---- JSON-RPC
+async function post(url, body) {
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(`${new URL(url).host}: HTTP ${res.status}`);
+  return res.json();
+}
+// Several calls in one request; each result is the value, or an Error for that call alone.
+async function batch(url, calls) {
+  if (!calls.length) return [];
+  const out = await post(url, calls.map(([method, params], id) => ({ jsonrpc: '2.0', id, method, params })));
+  if (!Array.isArray(out)) throw new Error(`${new URL(url).host}: ${out?.error?.message ?? 'no batch answer'}`);
+  const byId = new Map(out.map(r => [r.id, r]));
+  return calls.map((_, id) => {
+    const r = byId.get(id);
+    return !r ? new Error('no answer') : r.error ? new Error(r.error.message) : r.result;
+  });
+}
+async function one(url, method, params = []) {
+  const [r] = await batch(url, [[method, params]]);
+  if (r instanceof Error) throw r;
+  return r;
+}
+const ok = r => r !== undefined && r !== null && !(r instanceof Error);
+
+// ---- ABI words
+const strip = h => String(h).replace(/^0x/, '').toLowerCase();
+const pad = v => (typeof v === 'bigint' ? v.toString(16) : strip(v)).padStart(64, '0');
+const ethCall = (to, selector, ...args) => ['eth_call', [{ to, data: selector + args.map(pad).join('') }, 'latest']];
+const words = h => strip(h).match(/.{64}/g) ?? [];
+const big = w => BigInt('0x' + (w || '0'));
+const addr = w => '0x' + strip(w).slice(-40);
+const hex = n => '0x' + n.toString(16);
+const num = h => parseInt(h, 16);
+function abiString(h) {
+  const w = words(h);
+  if (w.length < 2) return '';
+  const at = Number(big(w[0])) / 32, len = Number(big(w[at]));
+  const bytes = strip(h).slice((at + 1) * 64, (at + 1) * 64 + len * 2).match(/../g) ?? [];
+  return new TextDecoder().decode(new Uint8Array(bytes.map(b => parseInt(b, 16))));
+}
+const requestFilter = (from, to) => ({
+  address: C.system, fromBlock: hex(from), toBlock: hex(to),
+  topics: [TOPIC.callbackRequest, '0x' + pad(C.chainId), '0x' + pad(C.reactive), '0x' + pad(C.executor)],
+});
+
+// ---- Formatting
+// wei as a decimal with at most `places` decimals; `fixed` keeps the trailing zeros.
+function units(wei, places = 7, fixed = false) {
+  const neg = wei < 0n, step = 10n ** BigInt(18 - places);
+  const s = (((neg ? -wei : wei) + step / 2n) / step).toString().padStart(places + 1, '0');
+  let out = `${s.slice(0, -places)}.${s.slice(-places)}`;
+  if (!fixed) out = out.replace(/\.?0+$/, '');
+  return (neg ? '−' : '') + out;
+}
+const tokenCount = n => n >= 1000n * 10n ** 18n ? (n / 10n ** 18n).toLocaleString('en-US') : units(n, 4);
+const ratio = (a, b) => (b ? Number((a * 1000000n) / b) / 1e6 : NaN); // a / b as a float
+const signed = (x, digits = 1) => `${x >= 0 ? '+' : '−'}${Math.abs(x * 100).toFixed(digits)}%`;
+const arrow = x => `<span class="${x >= 0 ? 'up' : 'down'}">${x >= 0 ? '▲' : '▼'} ${signed(x)}</span>`;
+const shortAddr = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const shortHash = h => `${h.slice(0, 10)}…`;
+const clock = t => new Date(t * 1000).toISOString().slice(11, 19);
+const lag = s => (s <= 0 ? 'same second' : `+${s} s`);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const link = (url, text) => `<a href="${url}" target="_blank" rel="noopener">${esc(text)}</a>`;
+const $ = s => document.querySelector(s);
+
+// ---- State: everything read so far. Values stay when a read fails; the header shows how old they are.
+const S = {
+  head: { base: 0, lasna: 0 }, at: 0, error: '',
+  owner: '', leader: '', sender: '', setExecutor: '', feeBps: 30n,
+  following: null, reactiveBalance: null, reactiveDebt: null, executorBalance: null, executorDebt: null,
+  limits: null, openPositions: null, spentDay: 0n, spentToday: 0n, wethBalance: null, allowance: null,
+  filters: null,
+  logs: new Map(), baseFrom: 0, historyRead: false, // the executor's events, from Blockscout and the RPC
+  requests: new Map(), lasnaFrom: 0, // WingmanReactive's CallbackRequests on Lasna, by eventId
+  origins: new Map(), tokens: new Map(), reserves: new Map(), held: new Map(),
+};
+
+function addLog(l) { S.logs.set(`${l.tx}:${l.topics.join('')}:${l.data}`, l); }
+const fromRpc = l => ({ tx: l.transactionHash.toLowerCase(), block: num(l.blockNumber), index: num(l.logIndex),
+  time: num(l.blockTimestamp), topics: l.topics.map(t => t.toLowerCase()), data: l.data });
+const fromBlockscout = i => ({ tx: i.transaction_hash.toLowerCase(), block: i.block_number, index: i.index,
+  time: Math.floor(Date.parse(i.block_timestamp) / 1000), topics: i.topics.filter(Boolean).map(t => t.toLowerCase()), data: i.data });
+
+// CallbackRequest's data is abi.encode(version, abi.encode(config)); the callback payload inside it starts at hex 576
+// with the selector, then address(0), eventId and txHash (script/trace.sh reads the origin hash at the same place).
+function addRequest(l) {
+  const d = strip(l.data), selector = d.slice(576, 584);
+  if (selector !== PAYLOAD.swap && selector !== PAYLOAD.exit) return;
+  const w = d.slice(584).match(/.{64}/g) ?? [];
+  const rq = { tx: l.transactionHash.toLowerCase(), time: num(l.blockTimestamp), eventId: '0x' + w[1], origin: '0x' + w[2] };
+  if (selector === PAYLOAD.swap) {
+    const in0 = big(w[6]), in1 = big(w[7]); // a buy pays WETH in on one side only
+    Object.assign(rq, { kind: 'buy', leaderIn: in0 > in1 ? in0 : in1 });
+  } else {
+    Object.assign(rq, { kind: ['leader', 'tp', 'sl'][Number(big(w[7]))] ?? 'exit', token: addr(w[4]) });
+  }
+  if (!S.requests.has(rq.eventId)) S.requests.set(rq.eventId, rq);
+}
+
+// Positions and callbacks, replayed from the executor's events in order.
+function model() {
+  const logs = [...S.logs.values()].sort((a, b) => a.block - b.block || a.index - b.index);
+  const opened = new Map(), open = new Map(), inTx = new Map(), callbacks = [];
+  let lastExit = null;
+  for (const l of logs) {
+    const t = l.topics, w = words(l.data);
+    if (t[0] === TOPIC.positionOpened) {
+      const p = { token: addr(t[1]), pool: addr(t[2]), wethIn: big(w[0]), tokensOut: big(w[1]), r0: big(w[2]), r1: big(w[3]),
+        tp: big(w[4]), sl: big(w[5]), time: l.time };
+      opened.set(p.token, p);
+      open.set(p.token, p);
+      inTx.set(l.tx, { ...inTx.get(l.tx), opened: p });
+    } else if (t[0] === TOPIC.positionClosed) {
+      const c = { token: addr(t[1]), wethOut: big(w[1]), time: l.time, position: opened.get(addr(t[1])) };
+      open.delete(c.token);
+      lastExit = c;
+      inTx.set(l.tx, { ...inTx.get(l.tx), closed: c });
+    } else if (t[0] === TOPIC.callbackHandled) {
+      callbacks.push({ eventId: t[1], origin: t[2], status: Number(big(w[1])), tx: l.tx, time: l.time });
+    }
+  }
+  return { opened, open, inTx, callbacks, lastExit };
+}
+
+// One row per event Wingman reacted to: its origin trade, the Reactive transaction and the callback, newest first.
+function flows(m) {
+  const rows = new Map();
+  for (const cb of m.callbacks) if (!rows.has(cb.eventId)) rows.set(cb.eventId, { key: cb.eventId, origin: cb.origin, cb });
+  for (const rq of S.requests.values()) {
+    const row = rows.get(rq.eventId) ?? { key: rq.eventId, origin: rq.origin };
+    rows.set(rq.eventId, Object.assign(row, { rq }));
+  }
+  const when = r => S.origins.get(r.origin)?.time ?? r.rq?.time ?? r.cb?.time ?? 0;
+  return [...rows.values()].sort((a, b) => when(b) - when(a)).slice(0, C.rows);
+}
+
+const sym = t => S.tokens.get(t) ?? shortAddr(t);
+// WETH paid into the position's pool in the origin transaction: the buy that pushed the price over the line.
+function wethInto(o, p) {
+  const s = o && p && o.swaps.find(x => x.pool === p.pool);
+  return s ? big(s.w[C.weth < p.token ? 0 : 1]) : 0n;
+}
+
+function flowHtml(r, m) {
+  const o = S.origins.get(r.origin), t0 = o?.time, rq = r.rq, cb = r.cb, tx = cb && m.inTx.get(cb.tx);
+  const kind = rq?.kind ?? (cb?.status === BOUGHT || tx?.opened ? 'buy' : 'exit');
+  const token = rq?.token ?? tx?.opened?.token ?? tx?.closed?.token;
+  const name = token ? esc(sym(token)) : 'a token';
+  const p = token && m.opened.get(token), entry = p && (p.wethIn * Q112) / p.tokensOut;
+
+  let what = `A trade on ${name}`, extra = '';
+  if (kind === 'buy') {
+    what = `Leader bought ${name}`;
+    if (rq) extra = ` · ${units(rq.leaderIn)} ETH`;
+  } else if (kind === 'tp') {
+    what = `Price crossed ${p ? signed(ratio(p.tp, entry) - 1, 0) : 'the take-profit line'} on ${name}`;
+    const paid = wethInto(o, p);
+    if (paid) extra = ` · a ${units(paid)} ETH buy`;
+  } else if (kind === 'sl') {
+    what = `Price fell ${p ? signed(ratio(p.sl, entry) - 1, 0) : 'to the stop-loss line'} on ${name}`;
+  } else if (kind === 'leader') {
+    what = `Leader sold ${name}`;
+  }
+  const when = t0 ? `${clock(t0)} · ` : '';
+  const c1 = `<div class="c1"><div class="what">${what}</div><div class="meta">${when}${link(C.baseTx + r.origin, shortHash(r.origin))}${extra}</div></div>`;
+
+  const ask = { buy: 'Requested a copy buy', tp: 'Requested take profit', sl: 'Requested stop loss',
+    leader: 'Requested a copy sell', exit: 'Requested a sale' }[kind];
+  const c2 = rq
+    ? `<div class="c2"><div class="what">${ask}</div><div class="meta">${t0 ? `${lag(rq.time - t0)} · ` : ''}${link(C.lasnaTx + rq.tx, shortHash(rq.tx))}</div></div>`
+    : `<div class="c2 wait"><div class="what">${ask}</div><div class="meta">Reactive transaction not found yet</div></div>`;
+
+  let c3;
+  if (!cb) {
+    const so = t0 ? `+${Math.max(0, Math.floor(Date.now() / 1000) - t0)} s so far` : '';
+    c3 = `<div class="c3 wait"><div class="what dots">Callback on its way</div><div class="meta">${so}</div></div>`;
+  } else {
+    const meta = `${t0 ? `${lag(cb.time - t0)} · ` : ''}${link(C.baseTx + cb.tx, shortHash(cb.tx))}`;
+    if (cb.status === BOUGHT) {
+      const bought = tx?.opened ? ` for ${units(tx.opened.wethIn)} WETH` : '';
+      c3 = `<div class="c3"><div class="what">Bought${bought} <span class="st">Bought</span></div><div class="meta">${meta}</div></div>`;
+    } else if (cb.status === EXITED) {
+      const c = tx?.closed, pnl = c?.position ? `, ${arrow(ratio(c.wethOut, c.position.wethIn) - 1)}` : '';
+      c3 = `<div class="c3"><div class="what">Sold all${pnl} <span class="st">Exited</span></div><div class="meta">${meta}${c ? ` · ${units(c.wethOut)} WETH to you` : ''}</div></div>`;
+    } else {
+      c3 = `<div class="c3"><div class="what">Skipped <span class="st skip">${STATUS[cb.status] ?? cb.status}</span></div><div class="meta">${meta} · ${WHY[cb.status] ?? ''}</div></div>`;
+    }
+  }
+  return { html: c1 + c2 + c3, done: !!cb };
+}
+
+let firstRender = true;
+function renderFlows(rows, m) {
+  const box = $('#flows');
+  if (!rows.length) {
+    if (S.at) box.innerHTML = '<div class="empty">No callbacks yet: waiting for the leader\'s next trade.</div>';
+    return;
+  }
+  box.querySelector('.empty')?.remove();
+  const keep = new Set(rows.map(r => r.key));
+  for (const el of [...box.children]) if (!keep.has(el.dataset.key)) el.remove();
+  rows.forEach((r, i) => {
+    const { html, done } = flowHtml(r, m);
+    let el = box.querySelector(`[data-key="${r.key}"]`);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = firstRender ? 'flow' : 'flow fresh';
+      el.dataset.key = r.key;
+    }
+    if (el.dataset.html !== html) {
+      const landed = el.dataset.done === 'false' && done;
+      el.innerHTML = html;
+      el.dataset.html = html;
+      el.dataset.done = String(done);
+      if (landed) el.lastElementChild.classList.add('lit');
+    }
+    if (box.children[i] !== el) box.insertBefore(el, box.children[i] ?? null);
+  });
+  firstRender = false;
+}
+
+function holdingHtml(m) {
+  const list = [...m.open.values()].filter(p => (S.held.get(p.token) ?? 1n) > 0n).sort((a, b) => b.time - a.time);
+  const max = S.limits?.[4];
+  const slots = `${list.length}${max !== undefined ? ` of ${max}` : ''} slots${list.length > 1 ? ' · newest shown' : ''}`;
+  if (!list.length) {
+    const e = m.lastExit;
+    const last = e
+      ? `<div class="last">Last exit: <b>${esc(sym(e.token))}</b> at ${clock(e.time)} UTC${e.position ? `, ${arrow(ratio(e.wethOut, e.position.wethIn) - 1)}` : ''}<br><b>${units(e.wethOut)} WETH</b> went straight back to your wallet</div>`
+      : '<div class="last">No position yet.</div>';
+    const next = S.limits
+      ? `<div class="facts"><div>next copy buy up to <b>${units(S.limits[0])}</b> WETH</div><div>take profit <b>+${Number(S.limits[6]) / 100}%</b></div><div>stop loss <b>−${Number(S.limits[7]) / 100}%</b></div></div>`
+      : '';
+    return `<div class="k">Holding now · ${slots}</div><div class="pos-head"><div class="sym none">Nothing held</div><div class="addr">waiting for the leader's next buy</div></div>${last}${next}`;
+  }
+  const p = list[0], [r0, r1] = S.reserves.get(p.pool) ?? [p.r0, p.r1];
+  const wethFirst = C.weth < p.token, rw = wethFirst ? r0 : r1, rt = wethFirst ? r1 : r0;
+  const price = (rw * Q112) / rt, entry = (p.wethIn * Q112) / p.tokensOut;
+  const now = ratio(price, entry), tp = ratio(p.tp, entry), sl = ratio(p.sl, entry);
+  const at = x => Math.min(98, Math.max(2, 10 + (80 * (x - sl)) / (tp - sl))); // stop loss at 10%, take profit at 90%
+  const held = S.held.get(p.token) ?? p.tokensOut;
+  const withFee = held * (10000n - S.feeBps), worth = (withFee * rw) / (rt * 10000n + withFee); // the executor's V2 formula
+  const toTp = ratio(p.tp, price) - 1, toSl = 1 - ratio(p.sl, price);
+  return `<div class="k">Holding now · ${slots}</div>
+    <div class="pos-head"><div class="sym">${esc(sym(p.token))}</div><div class="addr">${link(C.baseAddress + p.token, shortAddr(p.token))} · since ${clock(p.time)}</div><div class="pct">${signed(now - 1)} <small>vs entry</small></div></div>
+    <div class="gauge">
+      <div class="track"></div><div class="entry" style="left:${at(1)}%"></div>
+      <div class="now" style="left:${at(now)}%"></div><div class="now-l" style="left:${at(now)}%">price now</div>
+      <div class="g-l" style="left:0;color:var(--bad)">▼ <b>Stop loss ${signed(sl - 1, 0)}</b><br>${toSl > 0 ? `${(toSl * 100).toFixed(1)}% below now` : 'reached: selling'}</div>
+      <div class="g-l" style="left:${at(1)}%;transform:translateX(-100%);color:var(--dim)">entry&nbsp;</div>
+      <div class="g-l" style="right:0;text-align:right;color:var(--good)"><b>Take profit ${signed(tp - 1, 0)}</b> ▲<br>${toTp > 0 ? `${(toTp * 100).toFixed(1)}% above now` : 'reached: selling'}</div>
+    </div>
+    <div class="facts"><div><b>${tokenCount(held)}</b> ${esc(sym(p.token))}</div><div>paid <b>${units(p.wethIn, 7, true)}</b> WETH</div><div>worth <b>${units(worth, 7, true)}</b> WETH now (${signed(ratio(worth, p.wethIn) - 1)})</div></div>`;
+}
+
+// Whether WingmanReactive holds each subscription it needs, as script/trace.sh's filter_state checks it.
+function subState(contract, topics) {
+  const same = (want, got) => (want === null ? got == null : (got ?? '').toLowerCase() === want);
+  const states = [];
+  for (const f of S.filters) {
+    if (BigInt(f.ChainId) !== C.chainId || !same(contract, f.Contract) || !topics.every((t, i) => same(t, f.Topics?.[i]))) continue;
+    for (const c of f.Configs ?? []) if ((c.Contract ?? '').toLowerCase() === C.reactive) states.push(c.Active);
+  }
+  return !states.length ? 'absent' : states.every(Boolean) ? 'active' : 'inactive';
+}
+function subscriptions(m) {
+  if (!S.filters || !S.leader) return null;
+  const leader = '0x' + pad(S.leader), want = [];
+  if (S.following !== false) want.push([null, [TOPIC.swap, null, leader, null]]); // stopFollowing() drops this one
+  want.push([null, [TOPIC.transfer, leader, null, null]], [C.executor, [TOPIC.positionOpened, null, null, null]],
+    [C.executor, [TOPIC.positionClosed, null, null, null]]);
+  for (const p of m.open.values()) want.push([p.pool, [TOPIC.sync, null, null, null], p.time]);
+  let active = 0, starting = 0;
+  for (const [contract, topics, since] of want) {
+    if (subState(contract, topics) === 'active') active++;
+    else if (since && Date.now() / 1000 - since < 120) starting++; // a new position's Sync takes a moment to register
+  }
+  return { active, starting, total: want.length };
+}
+
+function tile(value, unit, note, bad) {
+  return `<div><div class="v${bad ? ' bad' : ''}">${value} <small>${unit}</small></div><div class="s">${note}</div></div>`;
+}
+const debtNote = d => (d === null ? '' : d === 0n ? '<span class="ok">✓ no debt</span>' : `<span class="no">✗ owes ${units(d)}</span>`);
+
+function healthHtml(m) {
+  const out = [];
+  const rb = S.reactiveBalance, eb = S.executorBalance;
+  out.push(tile(rb === null ? '…' : units(rb, 4, true), 'lREACT', `Reactive fees · ${debtNote(S.reactiveDebt)}`, rb === 0n || S.reactiveDebt > 0n));
+  out.push(tile(eb === null ? '…' : units(eb, 7, true), 'ETH', `callback fees · ${debtNote(S.executorDebt)}`, eb === 0n || S.executorDebt > 0n));
+  if (S.limits && S.allowance !== null && S.wethBalance !== null && S.openPositions !== null) {
+    const [perTrade, cap, , , maxPositions] = S.limits;
+    const today = BigInt(Math.floor(Date.now() / 86400000)); // UTC day, as the executor counts spentToday
+    const spent = S.spentDay === today ? S.spentToday : 0n, left = cap > spent ? cap - spent : 0n;
+    const per = x => (perTrade ? x / perTrade : 0n);
+    const limits = [['allowance', per(S.allowance)], ['WETH in your wallet', per(S.wethBalance)], ['daily cap', per(left)],
+      ['slots', maxPositions > S.openPositions ? maxPositions - S.openPositions : 0n]];
+    const [limit, n] = limits.reduce((a, b) => (b[1] < a[1] ? b : a));
+    const note = n ? `slots ${S.openPositions}/${maxPositions} · today ${units(spent)}/${units(cap)}` : `<span class="no">✗ ${limit} used up</span>`;
+    out.push(tile(String(n), 'more copy buys', note, !n));
+  } else out.push(tile('…', 'more copy buys', ''));
+  const subs = subscriptions(m);
+  const subNote = !subs ? 'subscriptions …'
+    : subs.active === subs.total ? `${subs.active}/${subs.total} subscriptions`
+    : subs.active + subs.starting === subs.total ? `${subs.active}/${subs.total} subscriptions, 1 starting`
+    : `<span class="no">✗ ${subs.active}/${subs.total} subscriptions</span>`;
+  const wired = S.setExecutor && S.sender && (S.setExecutor !== C.executor || S.sender !== C.reactive) ? ' · <span class="no">✗ not wired</span>' : '';
+  out.push(tile(S.allowance === null ? '…' : units(S.allowance, 7), 'WETH', `allowance left · ${subNote}${wired}`));
+  return out.join('');
+}
+
+function render() {
+  const m = model();
+  const pill = $('#pill');
+  const [cls, label] = S.following === true ? ['pill', 'Following'] : S.following === false ? ['pill bad', 'Stopped'] : ['pill unknown', 'Connecting'];
+  pill.className = cls;
+  pill.lastElementChild.textContent = label;
+  $('#who').innerHTML = S.leader
+    ? `leader ${link(C.baseAddress + S.leader, shortAddr(S.leader))} → your executor ${link(C.baseAddress + C.executor, shortAddr(C.executor))}`
+    : '';
+  const age = S.at ? Math.round((Date.now() - S.at) / 1000) : null;
+  const fresh = age === null ? 'reading' : `refreshed ${age} s ago`;
+  $('#clock').innerHTML = `${new Date().toISOString().slice(0, 19).replace('T', ' ')} UTC · <span class="${age === null || age > 10 ? 'stale' : ''}" title="${esc(S.error)}">${fresh}</span><br>`
+    + `Base #${S.head.base.toLocaleString('en-US')} · Lasna #${S.head.lasna.toLocaleString('en-US')}`;
+  renderFlows(flows(m), m);
+  $('#holding').innerHTML = holdingHtml(m);
+  $('#health').innerHTML = healthHtml(m);
+}
+
+// ---- Reading
+async function once() {
+  const [b, l] = await Promise.all([
+    batch(C.base, [ethCall(C.executor, SEL.owner), ethCall(C.executor, SEL.feeBps), ethCall(C.executor, SEL.callbackSender)]),
+    batch(C.lasna, [ethCall(C.reactive, SEL.leader), ethCall(C.reactive, SEL.executor)]),
+  ]);
+  if (ok(b[0])) S.owner = addr(b[0]);
+  if (ok(b[1])) S.feeBps = big(words(b[1])[0]);
+  if (ok(b[2])) S.sender = addr(b[2]);
+  if (ok(l[0])) S.leader = addr(l[0]);
+  if (ok(l[1])) S.setExecutor = addr(l[1]);
+}
+
+// The executor's events from Blockscout: all of them once, then the newest page as a backstop for the RPC.
+async function readBlockscout() {
+  let url = `${C.blockscout}/addresses/${C.executor}/logs`;
+  for (let page = 0; url && page < (S.historyRead ? 1 : 20); page++) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Blockscout: HTTP ${res.status}`);
+    const d = await res.json();
+    d.items.forEach(i => addLog(fromBlockscout(i)));
+    url = d.next_page_params ? `${C.blockscout}/addresses/${C.executor}/logs?${new URLSearchParams(d.next_page_params)}` : '';
+  }
+  S.historyRead = true;
+}
+
+// Fees, limits, WETH and following: every 10 seconds.
+async function slow() {
+  try { await readBlockscout(); } catch (e) { S.error = e.message; }
+  const base = [['eth_getBalance', [C.executor, 'latest']], ethCall(C.proxy, SEL.debt, C.executor), ethCall(C.executor, SEL.limits),
+    ethCall(C.executor, SEL.openPositions), ethCall(C.executor, SEL.spentDay), ethCall(C.executor, SEL.spentToday)];
+  if (S.owner) base.push(ethCall(C.weth, SEL.balanceOf, S.owner), ethCall(C.weth, SEL.allowance, S.owner, C.executor));
+  const lasna = [['eth_getBalance', [C.reactive, 'latest']], ethCall(C.system, SEL.debt, C.reactive), ethCall(C.reactive, SEL.following)];
+  const [b, l] = await Promise.all([batch(C.base, base), batch(C.lasna, lasna)]);
+  const word = r => big(words(r)[0]);
+  if (ok(b[0])) S.executorBalance = BigInt(b[0]);
+  if (ok(b[1])) S.executorDebt = word(b[1]);
+  if (ok(b[2])) S.limits = words(b[2]).map(big);
+  if (ok(b[3])) S.openPositions = word(b[3]);
+  if (ok(b[4])) S.spentDay = word(b[4]);
+  if (ok(b[5])) S.spentToday = word(b[5]);
+  if (ok(b[6])) S.wethBalance = word(b[6]);
+  if (ok(b[7])) S.allowance = word(b[7]);
+  if (ok(l[0])) S.reactiveBalance = BigInt(l[0]);
+  if (ok(l[1])) S.reactiveDebt = word(l[1]);
+  if (ok(l[2])) S.following = word(l[2]) === 1n;
+}
+
+// Older CallbackRequests on Lasna, newest window first, until the callbacks on screen all have theirs.
+async function backfill() {
+  const head = num(await one(C.lasna, 'eth_blockNumber'));
+  S.lasnaFrom = head + 1;
+  for (let to = head, i = 0; i < 12 && to > 0; i++) {
+    const from = Math.max(1, to - LASNA_LOG_RANGE + 1);
+    (await one(C.lasna, 'eth_getLogs', [requestFilter(from, to)])).forEach(addRequest);
+    if (model().callbacks.slice(-C.rows).every(cb => S.requests.has(cb.eventId))) break;
+    to = from - 1;
+  }
+}
+
+// New events on both chains, and the price and size of every open position: every 2 seconds.
+async function fast() {
+  const [bh, lh] = await Promise.all([one(C.base, 'eth_blockNumber'), one(C.lasna, 'eth_blockNumber')]);
+  const baseHead = num(bh), lasnaHead = num(lh), held = [...model().open.values()];
+  // Ranges overlap the last read a little: a load-balanced RPC may answer from a node a block or two behind.
+  const baseFrom = Math.max(S.baseFrom ? S.baseFrom - 10 : 0, baseHead - BASE_LOG_RANGE + 1);
+  const lasnaFrom = Math.max(S.lasnaFrom ? S.lasnaFrom - 5 : 0, lasnaHead - LASNA_LOG_RANGE + 1);
+  const calls = [['eth_getLogs', [{ address: C.executor, fromBlock: hex(baseFrom), toBlock: hex(baseHead) }]]];
+  for (const p of held) calls.push(ethCall(p.pool, SEL.getReserves), ethCall(C.executor, SEL.positionOf, p.token));
+  // A failed Lasna read is retried next time without holding back the Base side.
+  const lasnaLogs = one(C.lasna, 'eth_getLogs', [requestFilter(lasnaFrom, lasnaHead)]).catch(e => e);
+  const [b, requests] = await Promise.all([batch(C.base, calls), lasnaLogs]);
+  if (ok(b[0])) {
+    b[0].forEach(l => addLog(fromRpc(l)));
+    S.baseFrom = baseHead + 1;
+  }
+  held.forEach((p, i) => {
+    const r = b[1 + 2 * i], h = b[2 + 2 * i];
+    if (ok(r)) { const w = words(r); S.reserves.set(p.pool, [big(w[0]), big(w[1])]); }
+    if (ok(h)) S.held.set(p.token, big(words(h)[0]));
+  });
+  let error = '';
+  if (ok(requests)) {
+    requests.forEach(addRequest);
+    S.lasnaFrom = lasnaHead + 1;
+  } else {
+    error = requests.message;
+  }
+  S.head = { base: baseHead, lasna: lasnaHead };
+  await details();
+  S.at = Date.now();
+  S.error = error;
+}
+
+// Origin transactions (time, and the buy that crossed a line) for the rows on screen, and token symbols.
+async function details() {
+  const m = model();
+  const need = [...new Set(flows(m).map(r => r.origin))].filter(h => !S.origins.has(h));
+  if (need.length) {
+    const receipts = await batch(C.base, need.map(h => ['eth_getTransactionReceipt', [h]]));
+    const untimed = [];
+    need.forEach((h, i) => {
+      const r = receipts[i];
+      if (!ok(r)) return;
+      const o = { block: num(r.blockNumber), time: r.logs[0]?.blockTimestamp ? num(r.logs[0].blockTimestamp) : 0,
+        swaps: r.logs.filter(l => l.topics[0] === TOPIC.swap).map(l => ({ pool: l.address.toLowerCase(), w: words(l.data) })) };
+      S.origins.set(h, o);
+      if (!o.time) untimed.push(o);
+    });
+    const blocks = await batch(C.base, untimed.map(o => ['eth_getBlockByNumber', [hex(o.block), false]]));
+    untimed.forEach((o, i) => { if (ok(blocks[i])) o.time = num(blocks[i].timestamp); });
+  }
+  const tokens = new Set([...m.opened.keys(), ...[...S.requests.values()].map(r => r.token).filter(Boolean)]);
+  const unknown = [...tokens].filter(t => !S.tokens.has(t));
+  const symbols = await batch(C.base, unknown.map(t => ethCall(t, SEL.symbol)));
+  unknown.forEach((t, i) => S.tokens.set(t, (ok(symbols[i]) && abiString(symbols[i]).slice(0, 12)) || shortAddr(t)));
+}
+
+async function readFilters() {
+  S.filters = (await one(C.lasna, 'rnk_getFilters'))?.TopicFilters ?? [];
+}
+
+async function guarded(fn) {
+  try { await fn(); } catch (e) { S.error = e.message; console.warn(fn.name, e); }
+  render();
+}
+function every(ms, fn) {
+  const tick = async () => { await guarded(fn); setTimeout(tick, ms); };
+  setTimeout(tick, ms);
+}
+function fit() { $('#app').style.zoom = Math.min(innerWidth / 1920, innerHeight / 1080); }
+
+async function start() {
+  fit();
+  addEventListener('resize', fit);
+  render();
+  setInterval(render, 1000);
+  await guarded(once);
+  await Promise.all([guarded(slow), guarded(readFilters)]);
+  await guarded(backfill);
+  await guarded(fast);
+  document.body.dataset.ready = '1'; // for the video's screenshots
+  every(2000, fast);
+  every(10000, slow);
+  every(30000, readFilters);
+}
+start();
+</script>
+</body>
+</html>

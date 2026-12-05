@@ -229,6 +229,22 @@ It links the hops through the origin transaction hash, which WingmanReactive put
 executor indexes in `CallbackHandled`. The two chains' block timestamps are whole seconds from different clocks, so
 the Reactive hop can show as `+-1s`. Other modes: `bash script/trace.sh --recent 10` and `bash script/trace.sh --status` (below).
 
+### Watch it in a browser
+
+[web/index.html](web/index.html) is a read-only monitor. The page reads both chains' public RPCs itself (and Blockscout
+for the executor's older events): no wallet, no server, no API key. Each row is one event Wingman reacted to, shown as
+its three hops with links. Below them: the open position against its take-profit and stop-loss lines, and what keeps
+the loop running (fees on both chains, how many copy buys the limits still allow, subscriptions). It refreshes every
+2 seconds.
+
+```
+python3 -m http.server 8000 -d web    # then open http://localhost:8000
+```
+
+`?reactive=0x...&executor=0x...` points it at your own deployment.
+
+![The monitor page, reading the 12/5 run](docs/monitor.png)
+
 ## Run it yourself
 
 ### Requirements
@@ -540,6 +556,7 @@ script/
   01_*.s.sol ... 08_*.s.sol  deployment and demo steps, in order
   trace.sh                 follows a trade to its callback; --status, --recent
 test/                      see Tests; mocks/ holds the test doubles
+web/index.html             the read-only monitor page: one file, reads both chains from the browser
 ```
 
 ## License

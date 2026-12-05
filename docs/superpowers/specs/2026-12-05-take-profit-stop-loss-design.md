@@ -302,3 +302,71 @@ leader 兩次買 0.00005 ETH。
 2. 每個視窗在同一筆交易裡打一根高點，可以一直擋住止損 → 寫進已知限制，不改合約（取最高價的代價）
 3. 同一筆交易的 Sync 比 Transfer 先處理時，E 會把 leader 的賣單算兩次 → 補進順序那條已知限制
 4. 止損被擋期間、價格又回到 E 以上時，跟賣重試要晚一筆 Sync（那筆先送了止損）→ 只是延遲，不改
+
+## 實測結果（2026-12-05 測試網，最終部署）
+
+README 和影片只用這一組地址和交易；12/4 的兩次部署只留在 leader 出場的設計文件。
+
+**合約**
+
+| 合約 | 鏈 | 地址 | 部署交易 |
+|---|---|---|---|
+| WingmanReactive | Lasna | 0x90e3149934d36858fc3d186276c35bea0d24891e | 0x9cf4b1f4acc96160c7c66a989673c04fee1b15d9f65e89afd4fc6db282038291 |
+| WingmanExecutor | Base Sepolia | 0xf093459EC4ebe17F301D44C184FC6687dfF9490A | 0x00d2602ab4ecbdd94b8fe54c77e2a14e71134d00775b8115bc5f2503453f64de |
+| setExecutor | Lasna | — | 0x1757b7b1853ba49de49b9a06a37036cbcd6a594a2793f29ba50b7a179c232f46 |
+| V2Factory、Launchpad、V2Router | Base Sepolia | 沿用 12/4：0x09d3791041D69C88Ad827A493181a1Dc90bc2954、0x728deEddA83cb6929cdF96908e9cBc8DbdeF8740、0xA422bB945F19E74d0dAE964F415d587ccF2a256F | 見 leader 出場的設計文件 |
+| WDEMO、池子（止盈那一輪） | Base Sepolia | 0x063996cC2718C1FDf3522856668621eC05a1075f、0x1e69657dA5C9B3D0670eB05a889D53df9f343351 | 0x8b42ca9815bee6cd35987d904de594030dad46580a5b2c629fb76b52f6d88afd |
+| WDEMO、池子（跟賣那一輪） | Base Sepolia | 0x49b381C691051DF7Ef7EFeB55133C84d08e3F4D9、0xdb7978e7C108A794c78755eDe65119e68F79a575 | 0x783728983181eb94a3f2f179fde2917578f5dff3ec08345d39d3b4848ee84e88 |
+
+03 另外三筆：注資 0x8a9fab2e35f203029dc6358cb0def65c003582c74940c4b3a423ca459bc5b6d1、包 WETH
+0xa36aa57daec314f7d48ac2c5b117ea8c0f5872a7d1f81e20a6796e6553bd8539、授權 0x9b6c403fe81782dfab668a339e10bab2d62c8716a6a88e4f06229a6403947b9b。
+
+**跟買：leader 買進 → Reactive → 回調**（止盈那一輪）
+
+| 跳 | 鏈、區塊 | 時間 | 交易 |
+|---|---|---|---|
+| leader 用 0.000025 ETH 買 WDEMO | Base Sepolia 67649214 | 06:21:51 UTC | [0x8ac6d9a8b2f0baac74e4f31200509f85d15ecad2b49239880c3baa999ee872bc](https://sepolia.basescan.org/tx/0x8ac6d9a8b2f0baac74e4f31200509f85d15ecad2b49239880c3baa999ee872bc) |
+| WingmanReactive 的 react()，請求 onLeaderSwap | Lasna 9992554 | 同一秒 | [0x8a2100e4ad2b760a697746f48a764b81ef91936903e4bb649c11879cca6eab16](https://lasna.reactscan.net/tx/0x8a2100e4ad2b760a697746f48a764b81ef91936903e4bb649c11879cca6eab16) |
+| 回調：跟買 0.00002 WETH，Bought | Base Sepolia 67649220 | +1 秒 | [0x2068cfa4c24e543483a497479ea1ceb48fdb73cc69b5479898189236357517b5](https://sepolia.basescan.org/tx/0x2068cfa4c24e543483a497479ea1ceb48fdb73cc69b5479898189236357517b5) |
+
+**止盈：market 拉盤 → Reactive（Sync 碰到止盈線）→ 回調**
+
+| 跳 | 鏈、區塊 | 時間 | 交易 |
+|---|---|---|---|
+| market 用 0.0003 ETH 買 WDEMO（08） | Base Sepolia 67650329 | 06:25:34 UTC | [0x7cfb350a47baebd30db3f21edc5d06d9b4923f34fec73ad5a0cb9e5da9a91af9](https://sepolia.basescan.org/tx/0x7cfb350a47baebd30db3f21edc5d06d9b4923f34fec73ad5a0cb9e5da9a91af9) |
+| WingmanReactive 的 react()（那筆的 Sync，logIndex 6），請求 onExit、kind = TakeProfit | Lasna 9992761 | +0 秒 | [0xc5d87494e3dbbad56788698354ef267849f5649877fc7e1256976833e0d38b0a](https://lasna.reactscan.net/tx/0xc5d87494e3dbbad56788698354ef267849f5649877fc7e1256976833e0d38b0a) |
+| 回調：賣出整個倉位，Exited | Base Sepolia 67650334 | +1 秒 | [0x1b08b916f1c13dc580a0fb92e33293a09a10748afb961fc2627781b97aaa030c](https://sepolia.basescan.org/tx/0x1b08b916f1c13dc580a0fb92e33293a09a10748afb961fc2627781b97aaa030c) |
+
+拉盤前 `--status` 顯示「take profit +47.6% away, stop loss -31.1% away」。整個倉位（18,618,372,422,508,971,913,787,902）賣得
+0.000032736539829326 WETH：跟買付 0.00002，**賺 63.7%**，和 `test_demoNumbers_pumpCrossesTheTakeProfit` 算的數字完全一樣。
+follower 的 WETH 0.000758919611250232 → 0.000791656151079558。
+
+**跟賣：leader 賣出 → Reactive → 回調**（第二輪：05 發新幣、06 跟買成交後）
+
+| 跳 | 鏈、區塊 | 時間 | 交易 |
+|---|---|---|---|
+| leader 買進（06），跟買 Bought | Base Sepolia 67653512 → 67653516 | 06:36:11 UTC，+1 秒 | [0x683c4faeb6837dabc302887d22c463964e04c7518fb003f449be8bfa5713dcb8](https://sepolia.basescan.org/tx/0x683c4faeb6837dabc302887d22c463964e04c7518fb003f449be8bfa5713dcb8) → Lasna [0x3d461f87…](https://lasna.reactscan.net/tx/0x3d461f870b6b66f1cccfa360050b54fcd5f24205d7df8a28bbb937a033037e16) → [0xf053ce84…](https://sepolia.basescan.org/tx/0xf053ce84b190f66bdae9d4d42d610e094b66ef509b8a696ed6e5a09b5ba2786c) |
+| leader 賣光 WDEMO（07；前一筆是 approve 0xedd34137259ffe8a834dcb276b977a8f74c4ee9fcae1ff3b331ca319cf7132f6） | Base Sepolia 67658957 | 06:54:20 UTC | [0x7c83982f08c5900227c2cbae5b24635ce6cacad3b696feac6748679c4439ec48](https://sepolia.basescan.org/tx/0x7c83982f08c5900227c2cbae5b24635ce6cacad3b696feac6748679c4439ec48) |
+| WingmanReactive 的 react()（leader 的 Transfer，logIndex 9），請求 onExit、kind = LeaderExit | Lasna 9994362 | 同一秒 | [0x92990fa23d21738eb5c934a1e794e94a990991e68355d5ea258befab597652c0](https://lasna.reactscan.net/tx/0x92990fa23d21738eb5c934a1e794e94a990991e68355d5ea258befab597652c0) |
+| 回調：賣出整個倉位，Exited | Base Sepolia 67658963 | +1 秒 | [0x4430521478a161f9d79d4c92bc1cb840d12dc4e86dfa130fee7d8552f7fb892d](https://sepolia.basescan.org/tx/0x4430521478a161f9d79d4c92bc1cb840d12dc4e86dfa130fee7d8552f7fb892d) |
+
+payload 的基準是 E（WETH 0.001019104670138714、代幣 9.81e26，leader 這筆賣完後的估算）。整個倉位賣得 0.000018919611250232 WETH，
+這一趟虧 5.4%（淺池子來回的手續費和價差，和 12/4 一樣）。之後 `--status` 顯示倉位已清空。
+
+**實收費用**
+
+| | 實收 |
+|---|---|
+| 跟買回調（executor，區塊 67649220、67653516） | 0.0000023272788、0.0000020827224 ETH |
+| 止盈回調（executor，區塊 67650334） | 0.000001226703368093 ETH |
+| 跟賣回調（executor，區塊 67658963） | 0.0000012456048 ETH |
+| WingmanReactive（setExecutor 的訂閱、兩輪的所有 react()） | 1 → 0.8522272 lREACT，共 0.1477728 |
+
+預演量到的回調 gas（鏈上真實狀態）：跟買 296,127 和 259,073、止盈 128,901、跟賣 131,787。
+
+**部署時的插曲**：第一次跑 03 時 `.env` 的 REACTIVE 還是舊地址，部署出的 executor 0x92259a321ebe08d2b47675585f3c4165de0e5973
+只認舊的 WingmanReactive，不能用（舊的已提光 lREACT，也只回調舊 executor，所以它不會被觸發）。04 因為對舊合約呼叫 setExecutor，
+模擬就失敗，沒有送出。改好 `.env` 後重跑 03、04；那個 executor 的 0.0001 ETH 已用 withdrawEth 領回、WETH 授權已歸零。
+舊部署（12/4 第二次）也已收尾：WETH 授權歸零、executor 的 ETH 和 WingmanReactive 的 lREACT 都領回。
+
+**還沒做**：在 Basescan 驗證原始碼（`.env` 還沒有 ETHERSCAN_API_KEY），照計畫放到 README 之後補。

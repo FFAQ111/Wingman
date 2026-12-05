@@ -23,7 +23,8 @@ library DemoConfig {
     /// @dev Below every demo leader buy, so only smaller (or faked dust) buys are ignored.
     uint256 internal constant MIN_LEADER_WETH = 0.000015 ether;
     /// @dev One position per trial run (each run launches a new token). A position closes when the leader exits or the
-    ///      owner calls closePosition; one left open still counts, so raise this with setLimits if runs pile up.
+    ///      owner calls closePosition or withdrawPosition; one left open still counts, so raise this with setLimits if
+    ///      runs pile up.
     uint256 internal constant MAX_POSITIONS = 5;
     /// @dev From test_demoNumbers_copyBuyIsBoughtWithRoomToSpare: the demo copy buy pays about 449 bps more per token
     ///      than the leader, and 1000 leaves 500+ bps for one more small trade landing first. A leader buy of 10% of

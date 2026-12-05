@@ -76,8 +76,9 @@ interface IWingmanExecutor {
         uint256 stopLossPrice
     );
 
-    /// @notice Emitted whenever a position is sold, however: the leader's exit, take profit, stop loss or the owner's
-    ///         manual close. `wethOut` went straight to the owner.
+    /// @notice Emitted whenever a position closes, however: sold on the leader's exit, take profit, stop loss or the
+    ///         owner's closePosition, or sent to the owner unsold by withdrawPosition. `tokensIn` is the whole
+    ///         position; `wethOut` went straight to the owner, and is zero only for withdrawPosition.
     event PositionClosed(address indexed token, address indexed pool, uint256 tokensIn, uint256 wethOut);
 
     /// @notice Callback for a Swap that paid the leader. The callback proxy puts WingmanReactive's address in

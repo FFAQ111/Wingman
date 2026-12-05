@@ -144,6 +144,16 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         _sell(token, pool, wethIs0, tokens, wethOut);
     }
 
+    /// @notice Sends the whole position in `token` to the owner unsold: the way out when no sale can close it, e.g.
+    ///         when its pool has no WETH left to pay. It closes like a sale, so WingmanReactive stops tracking it.
+    // forge-lint: disable-next-line(missing-zero-check) -- address(0) never holds a position: NothingToClose
+    function withdrawPosition(address token) external onlyOwner {
+        uint256 tokens = positionOf[token].tokens;
+        require(tokens > 0, NothingToClose());
+        _close(token, FACTORY.getPair(token, address(WETH)), tokens, 0);
+        require(IERC20(token).transfer(OWNER, tokens), TransferFailed());
+    }
+
     /// @notice Sends leftover fee ETH back to the owner, e.g. before redeploying. The owner is the only recipient.
     function withdrawEth(uint256 amount) external onlyOwner {
         _pay(payable(OWNER), amount);
@@ -301,15 +311,19 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         wethOut = _amountOut(tokens, tokenReserve, wethReserve);
     }
 
-    /// @dev Sells a whole position into its pool, which pays the WETH straight to the owner. The position is gone
-    ///      before any transfer.
+    /// @dev Sells a whole position into its pool, which pays the WETH straight to the owner.
     function _sell(address token, address pool, bool wethIs0, uint256 tokens, uint256 wethOut) private {
-        delete positionOf[token];
-        --openPositions;
-        emit PositionClosed(token, pool, tokens, wethOut);
-
+        _close(token, pool, tokens, wethOut);
         require(IERC20(token).transfer(pool, tokens), TransferFailed());
         (uint256 amount0Out, uint256 amount1Out) = wethIs0 ? (wethOut, uint256(0)) : (uint256(0), wethOut);
         IUniswapV2Pair(pool).swap(amount0Out, amount1Out, OWNER, "");
+    }
+
+    /// @dev Every way out of a position starts here, before any transfer: the position is gone, and PositionClosed
+    ///      tells WingmanReactive to stop tracking its pool.
+    function _close(address token, address pool, uint256 tokens, uint256 wethOut) private {
+        delete positionOf[token];
+        --openPositions;
+        emit PositionClosed(token, pool, tokens, wethOut);
     }
 }

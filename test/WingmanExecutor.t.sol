@@ -593,6 +593,55 @@ contract WingmanExecutorTest is Test {
         assertEq(_held(token), tokens, "the position stays");
     }
 
+    function test_withdrawPosition_onlyOwner_sendsTheTokensToTheOwner() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        uint256 tokens = _held(token);
+        uint256 followerWeth = weth.balanceOf(follower);
+
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(WingmanExecutor.NotOwner.selector);
+        executor.withdrawPosition(token);
+
+        vm.expectEmit(address(executor));
+        emit IWingmanExecutor.PositionClosed(token, pool, tokens, 0);
+        vm.prank(follower);
+        executor.withdrawPosition(token);
+        assertEq(IERC20(token).balanceOf(follower), tokens, "the owner gets the whole position");
+        assertEq(IERC20(token).balanceOf(address(executor)), 0);
+        assertEq(weth.balanceOf(follower), followerWeth, "nothing is sold");
+        assertEq(_held(token), 0);
+        assertEq(executor.openPositions(), 0);
+
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.NothingToClose.selector);
+        executor.withdrawPosition(token);
+    }
+
+    /// A pool with no WETH left to pay (on mainnet its liquidity can be pulled): no sale can close the position, but
+    /// the owner can still take the tokens and free the position's slot.
+    function test_withdrawPosition_freesAPositionNoSaleCanClose() public {
+        (address token, address pool) = _launch(POOL_ETH);
+        _deliver(_leaderBuys(token, LEADER_BUY));
+        uint256 tokens = _held(token);
+        IWingmanExecutor.Exit memory exit = _exitAt(token, pool);
+        // The demo pair cannot lose its liquidity, so its reserves are mocked with the WETH side emptied.
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pool).getReserves();
+        if (address(weth) < token) reserve0 = 0;
+        else reserve1 = 0;
+        vm.mockCall(pool, abi.encodeCall(IUniswapV2Pair.getReserves, ()), abi.encode(reserve0, reserve1, uint32(0)));
+
+        _assertStatus(_deliverExit(exit), IWingmanExecutor.Status.ExitSlippage);
+        vm.prank(follower);
+        vm.expectRevert(WingmanExecutor.BelowMinWethOut.selector);
+        executor.closePosition(token, 0);
+
+        vm.prank(follower);
+        executor.withdrawPosition(token);
+        assertEq(IERC20(token).balanceOf(follower), tokens);
+        assertEq(executor.openPositions(), 0, "the slot is free again");
+    }
+
     // ---------------------------------------------------------------- owner
 
     function test_setLimits_onlyOwner() public {

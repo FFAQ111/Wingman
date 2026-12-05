@@ -226,6 +226,25 @@ contract EndToEndTest is ReactiveTest {
         assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "no exit asked");
     }
 
+    /// The same when the owner takes the tokens back unsold.
+    function test_withdrawnPosition_stopsFollowingTheExit() public {
+        (address token, address pool) = _launch();
+        _leaderBuys(token);
+        _react(FeeMode.Subsidized); // the copy buy
+        _react(FeeMode.Subsidized); // PositionOpened
+        assertEq(reactive.poolOf(token), pool);
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.prank(follower);
+        executor.withdrawPosition(token);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+
+        _react(FeeMode.Subsidized); // PositionClosed
+        assertEq(reactive.poolOf(token), address(0), "no longer tracked");
+        _leaderSellsAll(token);
+        _react(FeeMode.Subsidized);
+        assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "no exit asked");
+    }
+
     /// Anyone can call the demo MemeToken's transferFrom(leader, anyone, 0) without an allowance (allowance -= 0 does
     /// not underflow): it emits a Transfer from the leader that moves nothing, which must not sell the position.
     function test_zeroTransferFromByAnyone_doesNotExit() public {

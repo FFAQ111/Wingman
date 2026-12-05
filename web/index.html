@@ -258,7 +258,7 @@ const S = {
 
 function addLog(l) { S.logs.set(`${l.tx}:${l.topics.join('')}:${l.data}`, l); }
 const fromRpc = l => ({ tx: l.transactionHash.toLowerCase(), block: num(l.blockNumber), index: num(l.logIndex),
-  time: num(l.blockTimestamp), topics: l.topics.map(t => t.toLowerCase()), data: l.data });
+  time: num(l.blockTimestamp) || 0, topics: l.topics.map(t => t.toLowerCase()), data: l.data });
 const fromBlockscout = i => ({ tx: i.transaction_hash.toLowerCase(), block: i.block_number, index: i.index,
   time: Math.floor(Date.parse(i.block_timestamp) / 1000), topics: i.topics.filter(Boolean).map(t => t.toLowerCase()), data: i.data });
 
@@ -268,7 +268,8 @@ function addRequest(l) {
   const d = strip(l.data), selector = d.slice(576, 584);
   if (selector !== PAYLOAD.swap && selector !== PAYLOAD.exit) return;
   const w = d.slice(584).match(/.{64}/g) ?? [];
-  const rq = { tx: l.transactionHash.toLowerCase(), time: num(l.blockTimestamp), eventId: '0x' + w[1], origin: '0x' + w[2] };
+  const rq = { tx: l.transactionHash.toLowerCase(), block: num(l.blockNumber), time: num(l.blockTimestamp) || 0,
+    eventId: '0x' + w[1], origin: '0x' + w[2] };
   if (selector === PAYLOAD.swap) {
     const in0 = big(w[6]), in1 = big(w[7]); // a buy pays WETH in on one side only
     Object.assign(rq, { kind: 'buy', leaderIn: in0 > in1 ? in0 : in1 });
@@ -311,7 +312,8 @@ function flows(m) {
     const row = rows.get(rq.eventId) ?? { key: rq.eventId, origin: rq.origin };
     rows.set(rq.eventId, Object.assign(row, { rq }));
   }
-  const when = r => S.origins.get(r.origin)?.time ?? r.rq?.time ?? r.cb?.time ?? 0;
+  // A row with no known time yet is the newest: its times are read once it is on screen.
+  const when = r => [S.origins.get(r.origin)?.time, r.cb?.time, r.rq?.time].find(t => t > 0) ?? Infinity;
   return [...rows.values()].sort((a, b) => when(b) - when(a)).slice(0, C.rows);
 }
 
@@ -348,7 +350,7 @@ function flowHtml(r, m) {
   const ask = { buy: 'Requested a copy buy', tp: 'Requested take profit', sl: 'Requested stop loss',
     leader: 'Requested a copy sell', exit: 'Requested a sale' }[kind];
   const c2 = rq
-    ? `<div class="c2"><div class="what">${ask}</div><div class="meta">${t0 ? `${lag(rq.time - t0)} · ` : ''}${link(C.lasnaTx + rq.tx, shortHash(rq.tx))}</div></div>`
+    ? `<div class="c2"><div class="what">${ask}</div><div class="meta">${t0 && rq.time ? `${lag(rq.time - t0)} · ` : ''}${link(C.lasnaTx + rq.tx, shortHash(rq.tx))}</div></div>`
     : `<div class="c2 wait"><div class="what">${ask}</div><div class="meta">Reactive transaction not found yet</div></div>`;
 
   let c3;
@@ -356,7 +358,7 @@ function flowHtml(r, m) {
     const so = t0 ? `+${Math.max(0, Math.floor(Date.now() / 1000) - t0)} s so far` : '';
     c3 = `<div class="c3 wait"><div class="what dots">Callback on its way</div><div class="meta">${so}</div></div>`;
   } else {
-    const meta = `${t0 ? `${lag(cb.time - t0)} · ` : ''}${link(C.baseTx + cb.tx, shortHash(cb.tx))}`;
+    const meta = `${t0 && cb.time ? `${lag(cb.time - t0)} · ` : ''}${link(C.baseTx + cb.tx, shortHash(cb.tx))}`;
     if (cb.status === BOUGHT) {
       const bought = tx?.opened ? ` for ${units(tx.opened.wethIn)} WETH` : '';
       c3 = `<div class="c3"><div class="what">Bought${bought} <span class="st">Bought</span></div><div class="meta">${meta}</div></div>`;
@@ -620,6 +622,17 @@ async function details() {
     const blocks = await batch(C.base, untimed.map(o => ['eth_getBlockByNumber', [hex(o.block), false]]));
     untimed.forEach((o, i) => { if (ok(blocks[i])) o.time = num(blocks[i].timestamp); });
   }
+  // Some nodes give logs a zero blockTimestamp: read those blocks' times (Lasna: only for the rows on screen).
+  const lasnaBlocks = [...new Set(flows(model()).map(r => r.rq).filter(q => q && !q.time).map(q => q.block))];
+  const baseBlocks = [...new Set([...S.logs.values()].filter(l => !l.time).map(l => l.block))];
+  const [lb, bb] = await Promise.all([
+    batch(C.lasna, lasnaBlocks.map(n => ['eth_getBlockByNumber', [hex(n), false]])),
+    batch(C.base, baseBlocks.map(n => ['eth_getBlockByNumber', [hex(n), false]])),
+  ]);
+  const lasnaTime = new Map(lasnaBlocks.map((n, i) => [n, ok(lb[i]) ? num(lb[i].timestamp) : 0]));
+  const baseTime = new Map(baseBlocks.map((n, i) => [n, ok(bb[i]) ? num(bb[i].timestamp) : 0]));
+  for (const q of S.requests.values()) if (!q.time && lasnaTime.get(q.block)) q.time = lasnaTime.get(q.block);
+  for (const l of S.logs.values()) if (!l.time && baseTime.get(l.block)) l.time = baseTime.get(l.block);
   const tokens = new Set([...m.opened.keys(), ...[...S.requests.values()].map(r => r.token).filter(Boolean)]);
   const unknown = [...tokens].filter(t => !S.tokens.has(t));
   const symbols = await batch(C.base, unknown.map(t => ethCall(t, SEL.symbol)));

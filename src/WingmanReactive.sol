@@ -27,8 +27,10 @@ contract WingmanReactive is AbstractReactive {
         address token; // the position's token; zero means the pool is not tracked
         uint32 takeProfitAt; // earliest time (block.timestamp here, on Lasna) a take profit may be requested again
         uint32 stopLossAt; // the same for a stop loss: each has its own cooldown
+        uint32 leaderExitAt; // earliest time a leader exit still pending may be retried
         uint256 takeProfitPrice; // PositionOpened's lines, UQ112x112 as PoolPrice prices them
         uint256 stopLossPrice;
+        Reserves leaderExit; // E, the leader exit's benchmark while one is pending (pool order); zero means none
     }
 
     /// @notice Gas for each executor callback. Fees are charged on gas used, so the headroom costs nothing: a copy buy
@@ -184,23 +186,39 @@ contract WingmanReactive is AbstractReactive {
         _requestCallback(executor_, abi.encodeCall(IWingmanExecutor.onLeaderSwap, (address(0), swap)));
     }
 
-    /// @dev The leader moved a held token out: ask the executor to sell the whole position, with the pool's reserves
-    ///      as last seen as the benchmark. Only a Transfer that moves tokens counts: most ERC-20s let anyone call
+    /// @dev The leader moved a held token out: ask the executor to sell the whole position. The benchmark is E, the
+    ///      pool as estimated after the leader's own sale of that amount (PoolPrice.afterSale: without the fee, so
+    ///      never above the real sale), so however deep the leader dumps, only what others do before the callback
+    ///      lands counts against the floor. E is kept: if the sale is blocked, a later Sync back at E's price retries
+    ///      it (see _onSync). This contract need not learn whether the sale went through: one that does is followed by
+    ///      PositionClosed within seconds, well inside the cooldown, and that ends the tracking. Every leader transfer
+    ///      is requested at once and replaces E. Only a Transfer that moves tokens counts: most ERC-20s let anyone call
     ///      transferFrom(leader, anyone, 0) without an allowance (address poisoning does), and an ERC-721 Transfer
     ///      (same topic0) carries no data.
     function _onTransfer(LogRecord calldata log) private {
         address token = log.contractAddress;
         address pool = poolOf[token];
         if (pool == address(0)) return;
-        if (log.data.length != 32 || abi.decode(log.data, (uint256)) == 0) return;
+        if (log.data.length != 32) return;
+        uint256 amount = abi.decode(log.data, (uint256));
+        if (amount == 0) return;
 
         Reserves memory reserves = reservesOf[pool];
-        _requestExit(log, token, reserves.reserve0, reserves.reserve1, IWingmanExecutor.ExitKind.LeaderExit);
+        bool wethIs0 = PoolPrice.wethIsToken0(WETH, token);
+        (uint112 wethReserve, uint112 tokenReserve) = PoolPrice.sides(reserves.reserve0, reserves.reserve1, wethIs0);
+        (uint112 wethAfter, uint112 tokenAfter) = PoolPrice.afterSale(wethReserve, tokenReserve, amount);
+        (uint112 reserve0, uint112 reserve1) = PoolPrice.inPoolOrder(wethAfter, tokenAfter, wethIs0);
+        Tracked storage tracked = trackedOf[pool];
+        tracked.leaderExit = Reserves(reserve0, reserve1);
+        tracked.leaderExitAt = _cooledDownAt();
+        _requestExit(log, token, reserve0, reserve1, IWingmanExecutor.ExitKind.LeaderExit);
     }
 
-    /// @dev A held pool traded: record its reserves, then ask for at most one exit if its price reached a line whose
-    ///      cooldown has passed. A take profit carries this Sync as its benchmark; a stop loss, the reserves recorded
-    ///      before it, so that the dump that crossed the line is not its own floor. One request at most, because two
+    /// @dev A held pool traded: record its reserves, then ask for at most one exit, the first of these whose cooldown
+    ///      has passed: a take profit if the price reached its line, with this Sync as its benchmark; a stop loss if
+    ///      the price reached its line, with the reserves recorded before this Sync, so that the dump that crossed
+    ///      the line is not its own floor; a pending leader exit if the price is back at E, with E again as its
+    ///      benchmark (an attacker who holds the price down cannot drag it lower). One request at most, because two
     ///      requests from one Sync would share an eventId and the executor would take the second for a repeat.
     function _onSync(LogRecord calldata log) private {
         address pool = log.contractAddress;
@@ -213,8 +231,8 @@ contract WingmanReactive is AbstractReactive {
         reservesOf[pool] = Reserves(reserve0, reserve1);
         if (reserve0 == 0 || reserve1 == 0) return; // a real V2 pool never empties a side: nothing to price
 
-        (uint256 wethReserve, uint256 tokenReserve) =
-            PoolPrice.sides(reserve0, reserve1, PoolPrice.wethIsToken0(WETH, token));
+        bool wethIs0 = PoolPrice.wethIsToken0(WETH, token);
+        (uint256 wethReserve, uint256 tokenReserve) = PoolPrice.sides(reserve0, reserve1, wethIs0);
         uint256 price = PoolPrice.spot(wethReserve, tokenReserve);
         if (PoolPrice.atOrAbove(price, tracked.takeProfitPrice) && _cooledDown(tracked.takeProfitAt)) {
             tracked.takeProfitAt = _cooledDownAt();
@@ -222,6 +240,14 @@ contract WingmanReactive is AbstractReactive {
         } else if (PoolPrice.atOrBelow(price, tracked.stopLossPrice) && _cooledDown(tracked.stopLossAt)) {
             tracked.stopLossAt = _cooledDownAt();
             _requestExit(log, token, before.reserve0, before.reserve1, IWingmanExecutor.ExitKind.StopLoss);
+        } else if (tracked.leaderExit.reserve0 != 0 && _cooledDown(tracked.leaderExitAt)) {
+            Reserves memory estimate = tracked.leaderExit;
+            (uint256 wethEstimate, uint256 tokenEstimate) =
+                PoolPrice.sides(estimate.reserve0, estimate.reserve1, wethIs0);
+            if (PoolPrice.atOrAbove(price, PoolPrice.spot(wethEstimate, tokenEstimate))) {
+                tracked.leaderExitAt = _cooledDownAt();
+                _requestExit(log, token, estimate.reserve0, estimate.reserve1, IWingmanExecutor.ExitKind.LeaderExit);
+            }
         }
     }
 
@@ -237,7 +263,13 @@ contract WingmanReactive is AbstractReactive {
         poolOf[token] = pool;
         reservesOf[pool] = Reserves(reserve0, reserve1);
         trackedOf[pool] = Tracked({
-            token: token, takeProfitAt: 0, stopLossAt: 0, takeProfitPrice: takeProfitPrice, stopLossPrice: stopLossPrice
+            token: token,
+            takeProfitAt: 0,
+            stopLossAt: 0,
+            leaderExitAt: 0,
+            takeProfitPrice: takeProfitPrice,
+            stopLossPrice: stopLossPrice,
+            leaderExit: Reserves(0, 0)
         });
         SYSTEM.subscribe(
             TRADING_CHAIN_ID,

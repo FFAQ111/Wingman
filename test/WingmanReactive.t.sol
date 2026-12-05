@@ -249,14 +249,21 @@ contract WingmanReactiveTest is ReactiveTest {
         uint256 exit = _reactGas(_transferRecord(address(token), leader, makeAddr("buyer"), abi.encode(uint256(1))));
         _open(address(otherToken), address(otherPool), 5e17, 9e26, PoolPrice.spot(6e17, 9e26), 0);
         uint256 takeProfit = _reactGas(_syncRecord(address(otherPool), 6e17, 9e26));
+        _close(address(otherToken), address(otherPool));
+        _open(address(otherToken), address(otherPool), 5e17, 9e26);
+        _reactGas(_transferRecord(address(otherToken), leader, address(otherPool), abi.encode(uint256(1e25))));
+        vm.warp(block.timestamp + reactive.COOLDOWN());
+        uint256 retry = _reactGas(_syncRecord(address(otherPool), 5e17, 9e26));
         console2.log("react() gas, copy-buy request:", copyBuy);
         console2.log("react() gas, PositionOpened:", opened);
         console2.log("react() gas, exit request:", exit);
         console2.log("react() gas, take-profit request:", takeProfit);
+        console2.log("react() gas, leader-exit retry:", retry);
         assertLt(copyBuy, 300_000, "react() gets at most 900,000 gas");
         assertLt(opened, 300_000);
         assertLt(exit, 300_000);
         assertLt(takeProfit, 300_000);
+        assertLt(retry, 300_000);
     }
 
     // ---------------------------------------------------------------- following the leader out
@@ -324,11 +331,12 @@ contract WingmanReactiveTest is ReactiveTest {
         assertEq(reserve1, 9e26);
     }
 
-    function test_leaderTransferOfHeldToken_requestsExitWithRecordedReserves() public {
+    /// The leader sells 1e26 tokens into a pool recorded at 5e17 WETH and 9e26 tokens. The exit's benchmark is the
+    /// pool after that sale without the fee: 1e27 tokens and 5e17 * 9e26 / 1e27 = 4.5e17 WETH.
+    function test_leaderTransfer_requestsExitAgainstTheSaleEstimate() public {
         _emitPositionOpened(address(token), address(pool), 5e17, 9e26);
         _react(FeeMode.Subsidized); // WingmanReactive starts tracking the pool
-        address buyer = makeAddr("buyer");
-        _emitTransfer(token, leader, buyer, 1);
+        _emitTransfer(token, leader, address(pool), 1e26);
         CallbackResult[] memory r = _react(FeeMode.Subsidized);
 
         assertEq(r.length, 1, "one callback");
@@ -339,17 +347,20 @@ contract WingmanReactiveTest is ReactiveTest {
         assertEq(executor.exitCalls(), 1);
         assertEq(executor.lastSender(), address(reactive), "the network fills in WingmanReactive's address");
         IWingmanExecutor.Exit memory expected = IWingmanExecutor.Exit({
-            eventId: keccak256(abi.encode(_transferRecord(address(token), leader, buyer, abi.encode(uint256(1))))),
+            eventId: keccak256(
+                abi.encode(_transferRecord(address(token), leader, address(pool), abi.encode(uint256(1e26))))
+            ),
             txHash: bytes32(0),
             logIndex: 0,
             token: address(token),
-            reserve0: 5e17,
-            reserve1: 9e26,
+            reserve0: 45e16,
+            reserve1: 1e27,
             kind: IWingmanExecutor.ExitKind.LeaderExit
         });
         assertEq(abi.encode(executor.lastExit()), abi.encode(expected), "delivered exit");
     }
 
+    /// The estimate starts from the latest Sync: 6e17 WETH and 8e26 tokens, then 2e26 sold, is 4.8e17 and 1e27.
     function test_syncAfterPositionOpened_updatesTheExitBenchmark() public {
         _emitPositionOpened(address(token), address(pool), 5e17, 9e26);
         _react(FeeMode.Subsidized); // tracks the pool; the Sync subscription takes effect when this cycle ends
@@ -359,11 +370,131 @@ contract WingmanReactiveTest is ReactiveTest {
         assertEq(reserve0, 6e17);
         assertEq(reserve1, 8e26);
 
-        _emitTransfer(token, leader, makeAddr("buyer"), 1);
+        _emitTransfer(token, leader, makeAddr("buyer"), 2e26);
         _react(FeeMode.Subsidized);
         assertEq(executor.exitCalls(), 1);
-        assertEq(executor.lastExit().reserve0, 6e17, "the exit carries the latest Sync");
-        assertEq(executor.lastExit().reserve1, 8e26);
+        assertEq(executor.lastExit().reserve0, 48e16, "estimated from the latest Sync");
+        assertEq(executor.lastExit().reserve1, 1e27);
+    }
+
+    /// Opened at 1e18 WETH and 1e27 tokens, the leader moves 1e26 out: E is 1e18 * 1e27 / 1.1e27 WETH (rounded down)
+    /// against 1.1e27 tokens, a price of about 0.83 of the opening one. A blocked leader exit is retried once a Sync
+    /// after the cooldown shows the price back at E, with E itself as the benchmark again.
+    function test_blockedLeaderExit_retriesOnceThePriceIsBackAtTheEstimate() public {
+        _openAt(1000, type(uint256).max, 0);
+        uint256 start = block.timestamp;
+        _emitTransfer(token, leader, address(pool), 1e26);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 1, "the leader's exit");
+        _assertExitBenchmark(909_090_909_090_909_090, 11e26);
+
+        vm.warp(start + 5);
+        _syncAt(900);
+        assertEq(executor.exitCalls(), 1, "above E, but cooling down");
+        vm.warp(start + 25);
+        _syncAt(700);
+        assertEq(executor.exitCalls(), 1, "cooled down, but under E");
+        IReactive.LogRecord memory back = _syncAt(900);
+        assertEq(executor.exitCalls(), 2, "back above E");
+        IWingmanExecutor.Exit memory retry = executor.lastExit();
+        assertEq(uint256(retry.kind), uint256(IWingmanExecutor.ExitKind.LeaderExit));
+        assertEq(retry.eventId, keccak256(abi.encode(back)), "set off by that Sync");
+        _assertExitBenchmark(909_090_909_090_909_090, 11e26);
+    }
+
+    /// The leader moves more out before any Sync: the second estimate, from the same recorded reserves and 4e26
+    /// tokens (1e18 * 1e27 / 1.4e27 WETH against 1.4e27), is the one requested and the one a retry waits for. A
+    /// price of 0.75 is under the first estimate (about 0.83) but over the second (about 0.51).
+    function test_secondLeaderTransfer_replacesTheEstimate() public {
+        _openAt(1000, type(uint256).max, 0);
+        uint256 start = block.timestamp;
+        _emitTransfer(token, leader, address(pool), 1e26);
+        _react(FeeMode.Subsidized);
+        vm.warp(start + 1);
+        _emitTransfer(token, leader, address(pool), 4e26);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 2, "every leader transfer is requested at once");
+        _assertExitBenchmark(714_285_714_285_714_285, 14e26);
+
+        vm.warp(start + 21);
+        _syncAt(750);
+        assertEq(executor.exitCalls(), 3, "retried against the second estimate");
+        _assertExitBenchmark(714_285_714_285_714_285, 14e26);
+    }
+
+    /// The leader moves tokens to another wallet of its own, not into the pool: the estimate assumes a sale that did
+    /// not happen, so the floor is looser than it needs to be, and the exit is still requested.
+    function test_leaderTransferToAnotherWallet_stillRequestsAnExit() public {
+        _emitPositionOpened(address(token), address(pool), 5e17, 9e26);
+        _react(FeeMode.Subsidized);
+        _emitTransfer(token, leader, makeAddr("leader's other wallet"), 1e26);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 1);
+        _assertExitBenchmark(45e16, 1e27);
+    }
+
+    /// Tracking always starts with PositionOpened's reserves, which a real pool never reports as zero; if they were,
+    /// the estimate is 1 wei of WETH against the tokens moved out: no floor, and no division by zero.
+    function test_leaderTransferWithoutRecordedReserves_requestsAnExitWithoutAFloor() public {
+        _open(address(token), address(pool), 0, 0);
+        IReactive.LogRecord memory transfer =
+            _transferRecord(address(token), leader, address(pool), abi.encode(uint256(5e24)));
+        vm.expectCall(Config.SYSTEM_CONTRACT, _exitRequest(transfer, 1, 5e24, IWingmanExecutor.ExitKind.LeaderExit));
+        vm.prank(Config.SYSTEM_CONTRACT);
+        reactive.react(transfer);
+    }
+
+    /// An ERC-20 can report any amount; no sale can push a V2 reserve past uint112, so the estimate is capped there.
+    function test_hugeLeaderTransfer_doesNotRevert() public {
+        _open(address(token), address(pool), 5e17, 9e26);
+        IReactive.LogRecord memory transfer =
+            _transferRecord(address(token), leader, address(pool), abi.encode(type(uint256).max));
+        vm.expectCall(
+            Config.SYSTEM_CONTRACT,
+            _exitRequest(
+                transfer,
+                uint112(uint256(5e17) * 9e26 / type(uint112).max),
+                type(uint112).max,
+                IWingmanExecutor.ExitKind.LeaderExit
+            )
+        );
+        vm.prank(Config.SYSTEM_CONTRACT);
+        reactive.react(transfer);
+    }
+
+    /// A Sync that reaches the take-profit line while a leader exit is due for a retry asks for one exit, the take
+    /// profit: two requests from one Sync would share an eventId, and the executor would drop the second.
+    function test_oneSync_requestsAtMostOneExit() public {
+        _openAt(1000, _line(1500), 0);
+        uint256 start = block.timestamp;
+        _emitTransfer(token, leader, address(pool), 1e26);
+        _react(FeeMode.Subsidized);
+        vm.warp(start + 20);
+        _syncAt(1600);
+        assertEq(executor.exitCalls(), 2, "one more request, not two");
+        assertEq(uint256(executor.lastExit().kind), uint256(IWingmanExecutor.ExitKind.TakeProfit));
+    }
+
+    /// With WETH as token1 the pool reports (token, WETH); the estimate comes back in that order.
+    function test_leaderExitEstimate_withWethAsToken1() public {
+        WingmanReactive wethLast = _deployReactive(leader, WETH_LAST);
+        vm.prank(follower);
+        wethLast.setExecutor(address(executor));
+        vm.prank(Config.SYSTEM_CONTRACT);
+        wethLast.react(
+            _positionRecord(
+                IWingmanExecutor.PositionOpened.selector,
+                address(token),
+                address(pool),
+                _openedData(uint112(TOKENS), 1e18)
+            )
+        );
+        _emitTransfer(token, leader, address(pool), 1e26);
+        _react(FeeMode.Subsidized);
+        assertEq(executor.exitCalls(), 1);
+        IWingmanExecutor.Exit memory exit = executor.lastExit();
+        assertEq(exit.reserve0, 11e26, "token side first");
+        assertEq(exit.reserve1, 909_090_909_090_909_090, "WETH side second");
     }
 
     function test_leaderTransferOfTokenNotHeld_requestsNothing() public {
@@ -413,6 +544,28 @@ contract WingmanReactiveTest is ReactiveTest {
         vm.stopPrank();
         (reserve0,) = reactive.reservesOf(address(pool));
         assertEq(reserve0, 0, "a late Sync does not track the pool again");
+    }
+
+    /// Closing a position forgets its cooldowns and its pending leader exit: a new position in the same pool starts
+    /// clean, and its first take profit is requested at once.
+    function test_reopenedPosition_startsWithoutOldState() public {
+        _openAt(1000, _line(1500), _line(700));
+        _syncAt(1600); // take profit requested: its cooldown runs
+        _emitTransfer(token, leader, address(pool), 1e25);
+        _react(FeeMode.Subsidized); // leader exit requested: E is pending
+        _syncAt(690); // stop loss requested: its cooldown runs
+        assertEq(executor.exitCalls(), 3);
+        _close(address(token), address(pool));
+
+        _openAt(1000, _line(1500), _line(700));
+        WingmanReactive.Tracked memory tracked = _tracked(address(pool));
+        assertEq(tracked.takeProfitAt, 0);
+        assertEq(tracked.stopLossAt, 0);
+        assertEq(tracked.leaderExitAt, 0);
+        assertEq(tracked.leaderExit.reserve0, 0, "no pending leader exit");
+        assertEq(tracked.leaderExit.reserve1, 0);
+        _syncAt(1600);
+        assertEq(executor.exitCalls(), 4, "requested at once");
     }
 
     function test_reopenedPosition_isTrackedAgain() public {
@@ -807,8 +960,48 @@ contract WingmanReactiveTest is ReactiveTest {
 
     /// @dev WingmanReactive's state for `pool_`.
     function _tracked(address pool_) internal view returns (WingmanReactive.Tracked memory tracked) {
-        (tracked.token, tracked.takeProfitAt, tracked.stopLossAt, tracked.takeProfitPrice, tracked.stopLossPrice) =
-            reactive.trackedOf(pool_);
+        (
+            tracked.token,
+            tracked.takeProfitAt,
+            tracked.stopLossAt,
+            tracked.leaderExitAt,
+            tracked.takeProfitPrice,
+            tracked.stopLossPrice,
+            tracked.leaderExit
+        ) = reactive.trackedOf(pool_);
+    }
+
+    /// @dev The last exit delivered carried these reserves (in the pool's order) as its benchmark.
+    function _assertExitBenchmark(uint112 reserve0, uint112 reserve1) internal view {
+        assertEq(executor.lastExit().reserve0, reserve0, "benchmark reserve0");
+        assertEq(executor.lastExit().reserve1, reserve1, "benchmark reserve1");
+    }
+
+    /// @dev The callback request WingmanReactive makes for an exit set off by `log`, with this benchmark.
+    function _exitRequest(
+        IReactive.LogRecord memory log,
+        uint112 reserve0,
+        uint112 reserve1,
+        IWingmanExecutor.ExitKind kind
+    ) internal view returns (bytes memory) {
+        IWingmanExecutor.Exit memory exit = IWingmanExecutor.Exit({
+            eventId: keccak256(abi.encode(log)),
+            txHash: bytes32(log.txHash),
+            logIndex: log.logIndex,
+            token: log.contractAddress,
+            reserve0: reserve0,
+            reserve1: reserve1,
+            kind: kind
+        });
+        return abi.encodeCall(
+            ISystemContract.requestCallbackV_1_0,
+            (ISystemContract.CallbackConfiguration_V_1_0({
+                    chainId: Config.BASE_SEPOLIA_CHAIN_ID,
+                    recipient: address(executor),
+                    gasLimit: 1_000_000,
+                    payload: abi.encodeCall(IWingmanExecutor.onExit, (address(0), exit))
+                }))
+        );
     }
 
     function _close(address token_, address pool_) internal {

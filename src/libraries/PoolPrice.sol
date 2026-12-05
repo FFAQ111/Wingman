@@ -33,10 +33,10 @@ library PoolPrice {
     }
 
     /// @notice A pool's reserves, in the pool's order, as (WETH, token).
-    function sides(uint256 reserve0, uint256 reserve1, bool wethIs0)
+    function sides(uint112 reserve0, uint112 reserve1, bool wethIs0)
         internal
         pure
-        returns (uint256 wethReserve, uint256 tokenReserve)
+        returns (uint112 wethReserve, uint112 tokenReserve)
     {
         (wethReserve, tokenReserve) = wethIs0 ? (reserve0, reserve1) : (reserve1, reserve0);
     }

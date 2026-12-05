@@ -1036,9 +1036,9 @@ contract WingmanExecutorTest is Test {
     function _leaderExitEstimate(address token, address pool) internal returns (IWingmanExecutor.Exit memory exit) {
         exit = _exitAt(token, pool);
         bool wethIs0 = PoolPrice.wethIsToken0(address(weth), token);
-        (uint256 wethReserve, uint256 tokenReserve) = PoolPrice.sides(exit.reserve0, exit.reserve1, wethIs0);
+        (uint112 wethReserve, uint112 tokenReserve) = PoolPrice.sides(exit.reserve0, exit.reserve1, wethIs0);
         (uint112 wethAfter, uint112 tokenAfter) =
-            PoolPrice.afterSale(uint112(wethReserve), uint112(tokenReserve), IERC20(token).balanceOf(leader));
+            PoolPrice.afterSale(wethReserve, tokenReserve, IERC20(token).balanceOf(leader));
         (exit.reserve0, exit.reserve1) = PoolPrice.inPoolOrder(wethAfter, tokenAfter, wethIs0);
     }
 

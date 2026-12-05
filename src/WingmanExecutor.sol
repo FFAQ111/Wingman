@@ -317,8 +317,8 @@ contract WingmanExecutor is IWingmanExecutor, AbstractCallback {
         pool = FACTORY.getPair(token, address(WETH));
         wethIs0 = PoolPrice.wethIsToken0(address(WETH), token);
         // forge-lint: disable-next-line(unused-return) -- blockTimestampLast is not needed
-        (uint256 reserve0, uint256 reserve1,) = IUniswapV2Pair(pool).getReserves();
-        (uint256 wethReserve, uint256 tokenReserve) = PoolPrice.sides(reserve0, reserve1, wethIs0);
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pool).getReserves();
+        (uint112 wethReserve, uint112 tokenReserve) = PoolPrice.sides(reserve0, reserve1, wethIs0);
         wethOut = _amountOut(tokens, tokenReserve, wethReserve);
         price = PoolPrice.spot(wethReserve, tokenReserve);
     }

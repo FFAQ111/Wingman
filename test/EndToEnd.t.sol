@@ -28,9 +28,16 @@ contract EndToEndTest is ReactiveTest {
         IWingmanExecutor.Status status;
     }
 
+    /// @dev What the holder buys before the leader, to dump later: a full dump takes the price to about 0.44 of our
+    ///      average (under the -30% stop loss, and 56% under the price before it); a tenth of it at a time crosses the
+    ///      line about 8% under the step before.
+    uint256 internal constant HOLDER_BUY = 0.0005 ether;
+
     address internal follower = makeAddr("follower");
     address internal leader = makeAddr("leader");
     address internal market = makeAddr("market");
+    address internal holder = makeAddr("holder");
+    uint256 internal sellers;
 
     WETH internal weth;
     V2Factory internal factory;
@@ -265,6 +272,177 @@ contract EndToEndTest is ReactiveTest {
         assertEq(reactive.poolOf(token), pool);
     }
 
+    // ---------------------------------------------------------------- take profit and stop loss
+
+    /// The video's flow: the leader buys, we copy, the market lifts the price past the take-profit line, and the
+    /// position sells by itself with a profit.
+    function test_takeProfit_isTakenAfterThePriceRises() public {
+        (address token,) = _launch();
+        uint256 followerWeth = weth.balanceOf(follower);
+        _copied(token);
+        _trade(market, token, DemoConfig.PUMP_ETH);
+
+        _react(FeeMode.Subsidized); // the market's Sync reaches the take-profit line
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+        assertGt(weth.balanceOf(follower), followerWeth, "back with more than the copy cost");
+        assertEq(IERC20(token).balanceOf(address(executor)), 0, "the whole position is sold");
+
+        _react(FeeMode.Subsidized); // PositionClosed
+        assertEq(reactive.poolOf(token), address(0), "no longer tracked");
+    }
+
+    /// A slide through the stop-loss line, a tenth of the holder's tokens at a time: the trade that crosses it is
+    /// close to the one before, so the stop loss sells at once.
+    function test_stopLoss_slowSlide_isFollowedAtOnce() public {
+        (address token,) = _launch();
+        _holderBuysFirst(token);
+        _copied(token);
+        uint256 chunk = IERC20(token).balanceOf(holder) / 10;
+        uint256 soldAt;
+        for (uint256 i = 1; i <= 10 && soldAt == 0; ++i) {
+            _sellAs(holder, token, chunk);
+            _react(FeeMode.Subsidized);
+            Handled[] memory h = _handled();
+            if (h.length == 0) continue;
+            assertEq(h.length, 1);
+            _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+            soldAt = i;
+        }
+        emit log_named_uint("sold after the holder's tenth number", soldAt);
+        assertGt(soldAt, 0, "sold on the way down");
+        assertEq(IERC20(token).balanceOf(address(executor)), 0);
+    }
+
+    /// A crash in one trade, far under the price before it: the first stop loss is held back, and once the crash
+    /// has stood for a window the next trade sells the position at the crash's price.
+    function test_stopLoss_crash_waitsForAPriceThatStood() public {
+        (address token,) = _launch();
+        _holderBuysFirst(token);
+        _copied(token);
+        _holderSellsAll(token);
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.ExitSlippage);
+
+        vm.warp(vm.getBlockTimestamp() + 21);
+        _trade(makeAddr("dip buyer"), token, 0.00001 ether); // still under the line
+        _react(FeeMode.Subsidized);
+        h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+    }
+
+    /// Stop-loss hunting: a dump through the line, bought back before it stood for a window. The stop loss is held
+    /// back, nothing more is asked once the price is back over the line, and the position stays.
+    function test_stopLoss_huntIsBlocked_andThePositionStays() public {
+        (address token,) = _launch();
+        _holderBuysFirst(token);
+        _copied(token);
+        (uint256 held,,) = executor.positionOf(token);
+        uint256 proceeds = _holderSellsAll(token);
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.ExitSlippage);
+
+        _trade(holder, token, proceeds); // bought back: over the line again
+        _react(FeeMode.Subsidized);
+        assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "nothing asked");
+        (uint256 stillHeld,,) = executor.positionOf(token);
+        assertEq(stillHeld, held, "the position stays");
+    }
+
+    // ---------------------------------------------------------------- the leader's exit, estimated after its sale
+
+    /// The review's case: the leader dumps far more than our floor allows. With a 10% floor, the reserves before the
+    /// sale (the benchmark before this design) would block the exit, the four-times dump being about 17% under
+    /// them; the estimate after the leader's own sale lets it through.
+    function test_leaderDeepDump_isStillFollowed() public {
+        WingmanExecutor.Limits memory limits = _demoLimits();
+        limits.exitSlippageBps = 1000;
+        _setLimits(limits);
+        (address token,) = _launch();
+        _copied(token);
+        for (uint256 i; i < 3; ++i) {
+            _leaderBuys(token);
+            _react(FeeMode.Subsidized); // copies refused as Holding
+        }
+        _leaderSellsAll(token);
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+    }
+
+    /// A sandwich on the leader's exit: someone dumps before our callback lands, so the exit is held back by its
+    /// floor, then buys back. Once the cooldown has passed, the next trade with the price back at the estimate
+    /// retries the exit, and it goes through. The stop loss is off so that only the leader exit is in play.
+    function test_sandwichedLeaderExit_retriesOnceThePriceIsBack() public {
+        WingmanExecutor.Limits memory limits = _demoLimits();
+        limits.stopLossBps = 10_000;
+        _setLimits(limits);
+        (address token,) = _launch();
+        _holderBuysFirst(token);
+        _copied(token);
+        _leaderSellsAll(token);
+        uint256 proceeds = _holderSellsAll(token); // lands before our callback
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.ExitSlippage);
+
+        _trade(holder, token, proceeds);
+        _react(FeeMode.Subsidized);
+        assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "cooling down");
+
+        vm.warp(vm.getBlockTimestamp() + 21);
+        // The holder's round trip paid fees into the pool, leaving the price a little under the estimate.
+        _trade(makeAddr("buyer"), token, 0.00002 ether);
+        _react(FeeMode.Subsidized);
+        h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+    }
+
+    /// The leader moves its tokens to another wallet of its own: no sale in our pool, a looser floor, still out.
+    function test_leaderMovesTokensToAnotherWallet_isStillFollowed() public {
+        (address token,) = _launch();
+        _copied(token);
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        uint256 tokens = IERC20(token).balanceOf(leader);
+        vm.prank(leader);
+        assertTrue(IERC20(token).transfer(makeAddr("leader's other wallet"), tokens));
+        _switchToChain(Config.LASNA_CHAIN_ID);
+
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Exited);
+    }
+
+    // ---------------------------------------------------------------- following
+
+    function test_stopFollowing_thenResume() public {
+        (address first,) = _launch();
+        vm.prank(follower);
+        reactive.stopFollowing();
+        _leaderBuys(first);
+        _react(FeeMode.Subsidized);
+        assertEq(_countEmitted(Config.SYSTEM_CONTRACT, OmniConstants.TOPIC_CALLBACK_REQUEST), 0, "not copied");
+
+        vm.prank(follower);
+        reactive.resumeFollowing();
+        (address second,) = _launch();
+        _leaderBuys(second);
+        _react(FeeMode.Subsidized);
+        Handled[] memory h = _handled();
+        assertEq(h.length, 1);
+        _assertStatus(h[0].status, IWingmanExecutor.Status.Bought);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// @dev The market launches a token with the demo pool depth. test-lib drops the events of contracts it does not
@@ -293,6 +471,72 @@ contract EndToEndTest is ReactiveTest {
         IERC20(token).approve(address(router), type(uint256).max);
         router.sell(token, 0);
         vm.stopPrank();
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    /// @dev The leader buys `token` and the loop copies it: the copy buy, then PositionOpened, which starts the
+    ///      tracking and the pool's Sync subscription.
+    function _copied(address token) internal {
+        _leaderBuys(token);
+        _react(FeeMode.Subsidized); // the copy buy
+        _react(FeeMode.Subsidized); // PositionOpened
+    }
+
+    /// @dev `account` buys `token` for `eth` through the router.
+    function _trade(address account, address token, uint256 eth) internal {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        hoax(account, eth);
+        router.buy{ value: eth }(token, 0);
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    /// @dev The holder buys before the leader, to dump on the position later.
+    function _holderBuysFirst(address token) internal {
+        _trade(holder, token, HOLDER_BUY);
+    }
+
+    /// @dev `account` sells `tokens` of `token` through a fresh address, since the router sells a caller's whole
+    ///      balance.
+    function _sellAs(address account, address token, uint256 tokens) internal {
+        address seller = makeAddr(string.concat("seller ", vm.toString(++sellers)));
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.prank(account);
+        assertTrue(IERC20(token).transfer(seller, tokens));
+        vm.startPrank(seller);
+        IERC20(token).approve(address(router), tokens);
+        router.sell(token, 0);
+        vm.stopPrank();
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    /// @dev The holder sells its whole balance; returns the ETH it got.
+    function _holderSellsAll(address token) internal returns (uint256 eth) {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.startPrank(holder);
+        IERC20(token).approve(address(router), type(uint256).max);
+        eth = router.sell(token, 0);
+        vm.stopPrank();
+        _switchToChain(Config.LASNA_CHAIN_ID);
+    }
+
+    function _demoLimits() internal pure returns (WingmanExecutor.Limits memory) {
+        return WingmanExecutor.Limits({
+            maxPerTrade: DemoConfig.MAX_PER_TRADE,
+            dailyCap: DemoConfig.DAILY_CAP,
+            minLeaderWeth: DemoConfig.MIN_LEADER_WETH,
+            maxDriftBps: DemoConfig.MAX_DRIFT_BPS,
+            maxPositions: DemoConfig.MAX_POSITIONS,
+            exitSlippageBps: DemoConfig.EXIT_SLIPPAGE_BPS,
+            takeProfitBps: DemoConfig.TAKE_PROFIT_BPS,
+            stopLossBps: DemoConfig.STOP_LOSS_BPS
+        });
+    }
+
+    /// @dev The follower sets the executor's limits; positions opened afterwards take their prices from them.
+    function _setLimits(WingmanExecutor.Limits memory limits) internal {
+        _switchToChain(Config.BASE_SEPOLIA_CHAIN_ID);
+        vm.prank(follower);
+        executor.setLimits(limits);
         _switchToChain(Config.LASNA_CHAIN_ID);
     }
 
